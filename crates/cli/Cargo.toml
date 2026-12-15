@@ -1,0 +1,20 @@
+[package]
+name = "kemo-cli"
+version = "0.1.0"
+edition = "2021"
+description = "KEMO-FLOW-HEAVY 命令行入口"
+
+[[bin]]
+name = "kemo"
+path = "src/main.rs"
+
+[dependencies]
+kemo-contracts = { path = "../contracts" }
+kemo-runtime = { path = "../runtime" }
+kemo-server = { path = "../server" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

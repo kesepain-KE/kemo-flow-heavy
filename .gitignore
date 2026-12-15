@@ -1,0 +1,50 @@
+# --- Rust -----------------------------------------------------------------
+/target
+/apps/desktop/target/
+
+# --- Node / pnpm ----------------------------------------------------------
+node_modules/
+apps/studio/dist/
+*.tsbuildinfo
+npm-debug.log*
+pnpm-debug.log*
+
+# --- Runtime data ---------------------------------------------------------
+data-kemo/
+*.db
+*.db-wal
+*.db-shm
+
+# --- Secrets --------------------------------------------------------------
+.env
+.env.*
+!.env.example
+
+# --- Scratch / verification output ---------------------------------------
+.tmp/
+*.log
+
+# --- Python (legacy tooling) ---------------------------------------------
+.venv/
+__pycache__/
+*.py[cod]
+
+# --- Editors / OS ---------------------------------------------------------
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local runtime, generated files and private keys
+/data/
+/data-kemo-*/
+/apps/desktop/gen/
+/tools/e2e/out/
+/deliverables/
+*.sqlite
+*.sqlite3
+*.sqlite*-wal
+*.sqlite*-shm
+*.pem
+*.key
+*.pfx

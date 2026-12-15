@@ -1,0 +1,27 @@
+[package]
+name = "kemo-desktop"
+version = "0.1.0"
+description = "KEMO-FLOW-HEAVY 桌面外壳（Tauri 2）：内嵌 Rust 宿主与 Studio 工作台"
+authors = ["KEMO-FLOW-HEAVY contributors"]
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+
+# 独立的桌面构建单元，不并入根 workspace（避免 tauri-build 影响核心 crate 的构建）。
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+kemo-server = { path = "../../crates/server" }
+kemo-runtime = { path = "../../crates/runtime" }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
+panic = "abort"

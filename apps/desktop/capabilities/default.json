@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "KEMO-FLOW-HEAVY 桌面窗口：页面由内嵌宿主 http://127.0.0.1:17890 同源提供，不使用 Tauri IPC，因此只授予 core 默认能力。",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

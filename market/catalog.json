@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "id": "hello-kemo",
+      "package_id": "kemo.demo.hello-kemo",
+      "version": "0.1.0",
+      "display": { "name": "Hello KEMO", "description": "最小示例注册包：自带执行器与问候模块。" },
+      "description": "最小示例注册包：自带执行器与问候模块，用于演示市场安装/卸载。",
+      "publisher": "KEMO",
+      "path": "packages/hello-kemo",
+      "permissions": ["process.spawn"],
+      "tags": ["demo", "示例", "问候"],
+      "verified": false
+    }
+  ]
+}

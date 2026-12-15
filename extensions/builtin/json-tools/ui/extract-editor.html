@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>抽取路径扩展面板</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --ink: #171717;
+        --muted: #747474;
+        --line: #e0e0e0;
+        --accent: #2563eb;
+        --err: #b3261e;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 2px;
+        font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+        font-size: 12px;
+        color: var(--ink);
+        background: transparent;
+      }
+      label {
+        display: block;
+        margin-bottom: 4px;
+        font-size: 10px;
+        font-weight: 600;
+        color: var(--muted);
+      }
+      textarea {
+        width: 100%;
+        min-height: 96px;
+        resize: vertical;
+        padding: 7px 9px;
+        border: 1px solid var(--line);
+        border-radius: 5px;
+        background: #fff;
+        color: var(--ink);
+        font-family: "Cascadia Mono", Consolas, monospace;
+        font-size: 11px;
+        line-height: 1.5;
+        outline: none;
+      }
+      textarea:focus {
+        border-color: var(--accent);
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        margin-top: 6px;
+      }
+      button {
+        padding: 4px 9px;
+        border: 1px solid var(--line);
+        border-radius: 5px;
+        background: #fff;
+        color: var(--ink);
+        font-size: 10.5px;
+        cursor: pointer;
+      }
+      button:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      .status {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 9.5px;
+        color: var(--muted);
+        white-space: nowrap;
+      }
+      .dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: #c9c9c9;
+      }
+      .status.connected .dot {
+        background: var(--accent);
+      }
+      .status.error {
+        color: var(--err);
+      }
+    </style>
+  </head>
+  <body>
+    <label for="paths">抽取路径（Bridge 面板，每行一个）</label>
+    <textarea id="paths" rows="5" placeholder="order.id&#10;customer.name" spellcheck="false"></textarea>
+    <div class="row">
+      <button id="sample" type="button">填入示例路径</button>
+      <div class="status" id="status"><span class="dot"></span><span id="status-text">等待宿主握手…</span></div>
+    </div>
+    <script>
+      ;(() => {
+        const PROTOCOL = 'kemo.contracts/ui-bridge/v1'
+        const SAMPLE = ['order.id', 'order.amount', 'order.tags.0', 'customer.name', 'customer.level']
+        const textarea = document.getElementById('paths')
+        const status = document.getElementById('status')
+        const statusText = document.getElementById('status-text')
+        let connected = false
+        let timer = null
+
+        const send = (type, fields) => {
+          window.parent.postMessage({ protocol: PROTOCOL, type, ...(fields || {}) }, '*')
+        }
+        const resize = () => {
+          send('resize', { height: document.body.scrollHeight + 8 })
+        }
+        const ready = () => {
+          connected = true
+          status.classList.add('connected')
+          statusText.textContent = '扩展面板已连接'
+          send('ready', { bridge: PROTOCOL })
+          resize()
+        }
+        const push = () => {
+          if (timer) window.clearTimeout(timer)
+          timer = window.setTimeout(() => {
+            send('config_patch', { patch: { paths: textarea.value }, replace: false })
+          }, 120)
+        }
+        const applyConfig = (config) => {
+          const next = typeof config.paths === 'string' ? config.paths : Array.isArray(config.paths) ? config.paths.join('\n') : ''
+          if (next !== textarea.value) textarea.value = next
+        }
+
+        window.addEventListener('message', (event) => {
+          const data = event.data
+          if (!data || data.protocol !== PROTOCOL) return
+          if (data.type === 'init') {
+            applyConfig((data.context && data.context.config) || {})
+            ready()
+          } else if (data.type === 'config_changed') {
+            applyConfig(data.config || {})
+          } else if (data.type === 'dispose') {
+            connected = false
+          }
+        })
+
+        textarea.addEventListener('input', push)
+        document.getElementById('sample').addEventListener('click', () => {
+          textarea.value = SAMPLE.join('\n')
+          push()
+        })
+      })()
+    </script>
+  </body>
+</html>

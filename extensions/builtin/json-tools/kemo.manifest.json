@@ -1,0 +1,278 @@
+{
+  "schema_version": 1,
+  "id": "kemo.demo.json-tools",
+  "version": "0.1.0",
+  "display": {
+    "name": "JSON 工具（验收演示包）",
+    "description": "最终验收演示：一个此前不存在的业务能力（JSON 字段抽取 → 模板渲染 → 人工审批 → 文件输出），执行逻辑、数据契约、配置面板与运行时交互全部由本注册包提供，核心框架零修改。",
+    "icon": "braces",
+    "category": "demo",
+    "tags": ["demo", "json", "acceptance"]
+  },
+  "compat": {
+    "kemo": ">=0.1.0 <1.0.0"
+  },
+  "permissions": ["workspace.read", "workspace.write", "process.spawn"],
+  "resources": {
+    "cpu_millicores": 500,
+    "memory_mb": 128,
+    "network": false
+  },
+  "contributions": [
+    {
+      "kind": "executor",
+      "id": "js",
+      "display": {
+        "name": "JSON 工具执行器"
+      },
+      "languages": ["javascript"],
+      "transport": "process",
+      "entry": "runner.js",
+      "protocol": "kemo.contracts/executor/v1",
+      "capabilities": {
+        "streaming": true,
+        "cancel": true,
+        "interaction": true,
+        "artifacts": true,
+        "resume": false
+      }
+    },
+    {
+      "kind": "module",
+      "id": "source",
+      "display": {
+        "name": "JSON 文档输入"
+      },
+      "module_type": "input",
+      "contract": {
+        "ports": {
+          "inputs": [],
+          "outputs": [
+            {
+              "id": "source",
+              "label": "JSON 文档",
+              "data_type": "object",
+              "dimension": "single"
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.demo.json-tools/js",
+        "entry": "modules/source.js"
+      },
+      "limits": {
+        "timeout_seconds": 15,
+        "max_output_bytes": 1048576
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "JSON 内容",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "value": {
+                "type": "string",
+                "title": "JSON 内容",
+                "default": "{\n  \"order\": {\"id\": \"A-1024\", \"amount\": 1280, \"tags\": [\"vip\", \"rush\"]},\n  \"customer\": {\"name\": \"Ada\", \"level\": 3}\n}",
+                "x-ui-widget": "textarea"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "extract",
+      "display": {
+        "name": "字段抽取"
+      },
+      "module_type": "script",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "source",
+              "label": "JSON 文档",
+              "data_type": "object",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "fields",
+              "label": "抽取结果",
+              "data_type": "object",
+              "dimension": "single"
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.demo.json-tools/js",
+        "entry": "modules/extract.js"
+      },
+      "limits": {
+        "timeout_seconds": 15,
+        "max_output_bytes": 1048576
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "抽取路径",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "paths": {
+                "type": "string",
+                "title": "抽取路径（每行一个）",
+                "default": "order.id\norder.amount\ncustomer.name\ncustomer.level",
+                "x-ui-widget": "textarea"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        {
+          "mount": "inspector",
+          "kind": "component",
+          "title": "抽取路径（扩展 Bridge 面板）",
+          "entry": "ui/extract-editor.html",
+          "priority": 40
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "template",
+      "display": {
+        "name": "模板渲染与审批"
+      },
+      "module_type": "script",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "fields",
+              "label": "抽取结果",
+              "data_type": "object",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "text",
+              "label": "渲染文本",
+              "data_type": "string",
+              "dimension": "single"
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.demo.json-tools/js",
+        "entry": "modules/template.js"
+      },
+      "limits": {
+        "timeout_seconds": 180,
+        "max_output_bytes": 1048576
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "渲染配置",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "prefix": {
+                "type": "string",
+                "title": "文本前缀",
+                "default": "【已审批】\n",
+                "x-ui-widget": "textarea"
+              },
+              "suffix": {
+                "type": "string",
+                "title": "文本后缀",
+                "default": "",
+                "x-ui-widget": "textarea"
+              },
+              "require_approval": {
+                "type": "boolean",
+                "title": "需要人工审批",
+                "default": true
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "save",
+      "display": {
+        "name": "结果文件输出"
+      },
+      "module_type": "output",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "渲染文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "report",
+              "label": "结果文件",
+              "data_type": "file",
+              "dimension": "single"
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.demo.json-tools/js",
+        "entry": "modules/save.js"
+      },
+      "limits": {
+        "timeout_seconds": 15,
+        "max_output_bytes": 1048576
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "输出文件",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "file_name": {
+                "type": "string",
+                "title": "文件名",
+                "default": "result.md"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    }
+  ]
+}

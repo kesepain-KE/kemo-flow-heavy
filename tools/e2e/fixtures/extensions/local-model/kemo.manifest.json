@@ -1,0 +1,360 @@
+{
+  "schema_version": 1,
+  "id": "kemo.builtin.local-model",
+  "version": "0.1.0",
+  "display": {
+    "name": "本地模型服务（内置）",
+    "description": "Phase 3 演示注册包：以注册的「模型 + API 适配器 + 常驻执行器」接入本地 OpenAI 兼容模型端点，提供 Agent 运行器、探活模块与 Studio 模型面板；核心框架不含任何供应商硬编码。",
+    "icon": "model",
+    "category": "builtin",
+    "tags": [
+      "model",
+      "llm",
+      "local",
+      "builtin"
+    ]
+  },
+  "compat": {
+    "kemo": ">=0.1.0 <1.0.0"
+  },
+  "permissions": [
+    "workspace.read",
+    "workspace.write",
+    "network",
+    "process.spawn",
+    "secrets.read"
+  ],
+  "resources": {
+    "cpu_millicores": 500,
+    "memory_mb": 256,
+    "network": true
+  },
+  "contributions": [
+    {
+      "kind": "executor",
+      "id": "model-executor",
+      "display": {
+        "name": "本地模型执行器（常驻）"
+      },
+      "languages": [
+        "javascript"
+      ],
+      "transport": "process",
+      "entry": "runner.js",
+      "protocol": "kemo.contracts/executor/v1",
+      "capabilities": {
+        "streaming": false,
+        "cancel": true,
+        "interaction": false,
+        "artifacts": false,
+        "resume": false,
+        "resident": true
+      }
+    },
+    {
+      "kind": "model",
+      "id": "local-echo",
+      "display": {
+        "name": "KEMO Local Echo",
+        "description": "内置演示模型：面向本地 OpenAI 兼容端点（Ollama / llama.cpp / vLLM 等）的轻量对话模型声明。"
+      },
+      "provider": "local",
+      "model": "kemo-local-echo",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "context_window": 8192,
+      "max_output_tokens": 1024,
+      "capabilities": {
+        "structured_output": "unknown",
+        "tool_calling": "unsupported",
+        "reasoning": "unsupported",
+        "streaming": "unsupported"
+      },
+      "params_schema": {
+        "type": "object",
+        "properties": {
+          "temperature": {
+            "type": "number",
+            "title": "温度",
+            "default": 0.7,
+            "minimum": 0,
+            "maximum": 2
+          },
+          "system": {
+            "type": "string",
+            "title": "系统提示词",
+            "default": "你是 KEMO 本地助手。"
+          }
+        },
+        "additionalProperties": false
+      },
+      "secret_refs": [
+        {
+          "id": "api_key",
+          "required": false
+        }
+      ]
+    },
+    {
+      "kind": "model",
+      "id": "local-reasoner",
+      "display": {
+        "name": "KEMO Local Reasoner",
+        "description": "内置演示模型：同端点上的推理/思考模型声明，便于在 Studio 下拉中选择。"
+      },
+      "provider": "local",
+      "model": "kemo-local-reasoner",
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "context_window": 32768,
+      "max_output_tokens": 4096,
+      "capabilities": {
+        "structured_output": "unknown",
+        "tool_calling": "unsupported",
+        "reasoning": "supported",
+        "streaming": "unsupported"
+      },
+      "params_schema": {
+        "type": "object",
+        "properties": {
+          "temperature": {
+            "type": "number",
+            "title": "温度",
+            "default": 0.2,
+            "minimum": 0,
+            "maximum": 2
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "kind": "api_adapter",
+      "id": "openai-compatible",
+      "display": {
+        "name": "OpenAI 兼容适配器",
+        "description": "通过 /v1/models 与 /v1/chat/completions 接入 Ollama、llama.cpp、vLLM、LM Studio 等本地 OpenAI 兼容服务；适配逻辑完全位于注册包内。"
+      },
+      "protocol": "openai-chat-completions",
+      "execution": {
+        "executor": "kemo.builtin.local-model/model-executor",
+        "entry": "adapters/openai-compatible.js"
+      },
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "base_url": {
+            "type": "string",
+            "title": "API 地址",
+            "description": "OpenAI 兼容根地址，例如 http://127.0.0.1:11434/v1",
+            "default": "http://127.0.0.1:11434/v1"
+          },
+          "api_key": {
+            "type": "string",
+            "title": "API Key",
+            "description": "本地服务通常留空；也可通过请求体临时注入。"
+          },
+          "timeout_seconds": {
+            "type": "number",
+            "title": "超时（秒）",
+            "default": 10,
+            "minimum": 1,
+            "maximum": 60
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "kind": "agent_runtime",
+      "id": "local-chat",
+      "display": {
+        "name": "本地模型对话运行器",
+        "description": "把 Agent 模块的提示词与输入文本发送到已注册的本地模型端点，返回模型文本输出。"
+      },
+      "execution": {
+        "executor": "kemo.builtin.local-model/model-executor",
+        "entry": "agent/local-chat.js"
+      },
+      "capabilities": {
+        "tool_use": "unsupported",
+        "interaction": "unsupported",
+        "resume": "unsupported",
+        "multimodal": "unsupported"
+      },
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "temperature": {
+            "type": "number",
+            "title": "温度",
+            "default": 0.7,
+            "minimum": 0,
+            "maximum": 2
+          },
+          "system": {
+            "type": "string",
+            "title": "系统提示词",
+            "default": "你是 KEMO 本地助手。"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "kind": "module",
+      "id": "local_chat",
+      "display": {
+        "name": "本地模型对话",
+        "description": "Agent 模块：输入文本 + 模型配置 → 模型文本输出；由注册的 local-chat 运行器执行。"
+      },
+      "module_type": "agent",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "输入文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "text",
+              "label": "模型输出",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ]
+        },
+        "config_inputs": [
+          {
+            "id": "model",
+            "label": "模型配置",
+            "module_type": "api_config",
+            "required": true
+          }
+        ]
+      },
+      "implementation": {
+        "type": "agent_runtime",
+        "runtime": "kemo.builtin.local-model/local-chat"
+      },
+      "limits": {
+        "timeout_seconds": 120
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "生成参数",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "temperature": {
+                "type": "number",
+                "title": "温度",
+                "default": 0.7,
+                "minimum": 0,
+                "maximum": 2
+              },
+              "system": {
+                "type": "string",
+                "title": "系统提示词",
+                "default": "你是 KEMO 本地助手。",
+                "x-ui-widget": "textarea"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        {
+          "mount": "page",
+          "kind": "component",
+          "title": "本地模型服务",
+          "entry": "ui/local-model-panel.html",
+          "priority": 60
+        },
+        {
+          "mount": "global_panel",
+          "kind": "component",
+          "title": "本地模型服务",
+          "entry": "ui/local-model-panel.html",
+          "priority": 55
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "model_probe",
+      "display": {
+        "name": "模型端点探活",
+        "description": "调用已注册 API 适配器列出模型并测量延迟，可独立在工作流中使用。"
+      },
+      "module_type": "script",
+      "contract": {
+        "ports": {
+          "inputs": [],
+          "outputs": [
+            {
+              "id": "result",
+              "label": "探活结果",
+              "data_type": "object",
+              "dimension": "single",
+              "required": true
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.local-model/model-executor",
+        "entry": "modules/model-probe.js"
+      },
+      "limits": {
+        "timeout_seconds": 30,
+        "max_output_bytes": 1048576
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "端点",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "model": {
+                "type": "string",
+                "title": "模型",
+                "default": "kemo-local-echo",
+                "x-ui-widget": "model-select"
+              },
+              "base_url": {
+                "type": "string",
+                "title": "API 地址",
+                "default": "http://127.0.0.1:11434/v1",
+                "x-ui-widget": "text"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    }
+  ]
+}

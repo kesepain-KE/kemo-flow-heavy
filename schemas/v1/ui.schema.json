@@ -1,0 +1,541 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kemo-flow.dev/schemas/v1/ui.schema.json",
+  "title": "KEMO-FLOW-HEAVY UI registry & bridge (v1)",
+  "description": "UI 扩展的挂载契约与宿主↔扩展组件之间的消息协议。扩展 UI 默认运行在隔离上下文中，只能通过 UiToHost 消息请求受控能力；不得直接访问数据库、密钥库、调度器状态或未授权文件。",
+  "$defs": {
+    "BridgeVersion": { "const": "kemo.contracts/ui-bridge/v1" },
+    "MountPoint": {
+      "type": "string",
+      "enum": ["node_body", "inspector", "runtime_view", "console_tab", "global_panel", "page", "dialog"]
+    },
+    "UiMount": {
+      "type": "object",
+      "required": ["mount", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "mount": { "$ref": "#/$defs/MountPoint" },
+        "kind": { "type": "string", "enum": ["declarative", "component"] },
+        "title": { "type": "string", "maxLength": 80 },
+        "schema": { "$ref": "./common.schema.json#/$defs/JsonSchemaDocument" },
+        "entry": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "component": { "$ref": "./common.schema.json#/$defs/QualifiedRef" },
+        "props": { "type": "object" },
+        "priority": { "type": "integer", "minimum": 0, "maximum": 100 }
+      },
+      "if": { "properties": { "kind": { "const": "component" } }, "required": ["kind"] },
+      "dependentRequired": { "props": ["component"] },
+      "then": { "oneOf": [{ "required": ["entry"] }, { "required": ["component"] }], "not": { "required": ["schema"] } },
+      "else": { "required": ["schema"], "not": { "anyOf": [{ "required": ["entry"] }, { "required": ["component"] }] } }
+    },
+    "BridgeCapability": {
+      "type": "string",
+      "enum": [
+        "read_config",
+        "write_config",
+        "read_ports",
+        "read_runtime",
+        "assets_read",
+        "runtime_subscribe",
+        "interaction_submit",
+        "open_dialog",
+        "run_node"
+      ]
+    },
+    "Theme": {
+      "type": "object",
+      "required": ["mode", "tokens"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "type": "string", "enum": ["light", "dark"] },
+        "tokens": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "宿主解析后的设计令牌（CSS 变量名 → 值）。"
+        }
+      }
+    },
+    "UiContext": {
+      "type": "object",
+      "required": ["bridge_version", "node", "config", "capabilities", "theme", "locale"],
+      "additionalProperties": false,
+      "properties": {
+        "bridge_version": { "$ref": "#/$defs/BridgeVersion" },
+        "node": {
+          "type": "object",
+          "required": ["node_id", "module_ref"],
+          "additionalProperties": false,
+          "properties": {
+            "node_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+            "module_ref": { "$ref": "./common.schema.json#/$defs/QualifiedRef" },
+            "title": { "type": "string", "maxLength": 120 }
+          }
+        },
+        "config": { "type": "object" },
+        "ports": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "inputs": { "type": "array", "items": { "$ref": "./data.schema.json#/$defs/Port" } },
+            "outputs": { "type": "array", "items": { "$ref": "./data.schema.json#/$defs/Port" } }
+          }
+        },
+        "props": { "type": "object" },
+        "capabilities": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/BridgeCapability" },
+          "uniqueItems": true
+        },
+        "theme": { "$ref": "#/$defs/Theme" },
+        "locale": { "type": "string", "minLength": 2, "maxLength": 20 }
+      }
+    },
+    "InitMessage": {
+      "type": "object",
+      "required": ["type", "context"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "init" },
+        "context": { "$ref": "#/$defs/UiContext" }
+      }
+    },
+    "StateMessage": {
+      "type": "object",
+      "required": ["type", "config"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "state" },
+        "config": { "type": "object" },
+        "status": { "type": "string", "maxLength": 60 },
+        "runtime": { "type": "object" }
+      }
+    },
+    "ConfigChangedMessage": {
+      "type": "object",
+      "required": ["type", "config"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "config_changed" },
+        "config": { "type": "object" }
+      }
+    },
+    "EventMessage": {
+      "type": "object",
+      "required": ["type", "events"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "event" },
+        "events": { "type": "array", "items": { "$ref": "./events.schema.json#/$defs/RuntimeEvent" }, "maxItems": 100 }
+      }
+    },
+    "DisposeMessage": {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "dispose" },
+        "reason": { "type": "string", "maxLength": 200 }
+      }
+    },
+    "HostToUiMessage": {
+      "oneOf": [
+        { "$ref": "#/$defs/InitMessage" },
+        { "$ref": "#/$defs/StateMessage" },
+        { "$ref": "#/$defs/ConfigChangedMessage" },
+        { "$ref": "#/$defs/EventMessage" },
+        { "$ref": "#/$defs/ActionResultMessage" },
+        { "$ref": "#/$defs/DisposeMessage" }
+      ]
+    },
+    "ReadyMessage": {
+      "type": "object",
+      "required": ["type", "bridge"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "ready" },
+        "bridge": { "$ref": "#/$defs/BridgeVersion" },
+        "ui_version": { "type": "string", "maxLength": 40 }
+      }
+    },
+    "ConfigPatchMessage": {
+      "type": "object",
+      "required": ["type", "patch"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "config_patch" },
+        "patch": { "type": "object" },
+        "replace": { "type": "boolean", "default": false }
+      }
+    },
+    "ActionMessage": {
+      "type": "object",
+      "required": ["type", "action"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "action" },
+        "action": {
+          "type": "string",
+          "enum": ["open_dialog", "run_node", "submit_interaction", "request_asset_preview", "request_asset_upload", "request_export", "focus_port", "run_workflow", "validate_workflow"]
+        },
+        "args": { "type": "object" },
+        "request_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" }
+      }
+    },
+    "ActionResultMessage": {
+      "type": "object",
+      "required": ["type", "request_id", "action", "ok"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "action_result" },
+        "request_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "action": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "ok": { "type": "boolean" },
+        "error": { "type": "string", "maxLength": 2000 }
+      }
+    },
+    "NotifyMessage": {
+      "type": "object",
+      "required": ["type", "level", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "notify" },
+        "level": { "type": "string", "enum": ["info", "warn", "error"] },
+        "message": { "type": "string", "minLength": 1, "maxLength": 2000 }
+      }
+    },
+    "ResizeMessage": {
+      "type": "object",
+      "required": ["type", "height"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "resize" },
+        "height": { "type": "integer", "minimum": 0, "maximum": 20000 }
+      }
+    },
+    "InteractionDecisionMessage": {
+      "type": "object",
+      "required": ["type", "interaction_id", "decision"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "interaction_decision" },
+        "interaction_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "decision": { "type": "object" }
+      }
+    },
+    "UiToHostMessage": {
+      "oneOf": [
+        { "$ref": "#/$defs/ReadyMessage" },
+        { "$ref": "#/$defs/ConfigPatchMessage" },
+        { "$ref": "#/$defs/ActionMessage" },
+        { "$ref": "#/$defs/NotifyMessage" },
+        { "$ref": "#/$defs/ResizeMessage" },
+        { "$ref": "#/$defs/InteractionDecisionMessage" }
+      ]
+    },
+    "InteractionOption": {
+      "type": "object",
+      "required": ["value", "label"],
+      "additionalProperties": false,
+      "properties": {
+        "value": { "type": "string", "maxLength": 200 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 1000 }
+      }
+    },
+    "InteractionFieldBase": {
+      "type": "object",
+      "required": ["id", "label"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "required": { "type": "boolean", "default": true }
+      }
+    },
+    "InteractionField": {
+      "allOf": [
+        { "$ref": "#/$defs/InteractionFieldBase" },
+        {
+          "oneOf": [
+            {
+              "properties": {
+                "type": { "const": "single_choice" },
+                "options": { "type": "array", "items": { "$ref": "#/$defs/InteractionOption" }, "minItems": 1 },
+                "default": { "type": "string" }
+              },
+              "required": ["type", "options"]
+            },
+            {
+              "properties": {
+                "type": { "const": "multi_choice" },
+                "options": { "type": "array", "items": { "$ref": "#/$defs/InteractionOption" }, "minItems": 1 },
+                "min_selected": { "type": "integer", "minimum": 0 },
+                "max_selected": { "type": "integer", "minimum": 1 },
+                "default": { "type": "array", "items": { "type": "string" } }
+              },
+              "required": ["type", "options"]
+            },
+            {
+              "properties": {
+                "type": { "const": "approve_reject" },
+                "approve_label": { "type": "string", "maxLength": 60 },
+                "reject_label": { "type": "string", "maxLength": 60 }
+              },
+              "required": ["type"]
+            },
+            {
+              "properties": {
+                "type": { "const": "slider" },
+                "minimum": { "type": "number" },
+                "maximum": { "type": "number" },
+                "step": { "type": "number", "exclusiveMinimum": 0 },
+                "default": { "type": "number" }
+              },
+              "required": ["type", "minimum", "maximum"]
+            },
+            {
+              "properties": {
+                "type": { "const": "number" },
+                "minimum": { "type": "number" },
+                "maximum": { "type": "number" },
+                "step": { "type": "number", "exclusiveMinimum": 0 },
+                "default": { "type": "number" }
+              },
+              "required": ["type"]
+            },
+            {
+              "properties": {
+                "type": { "const": "text" },
+                "multiline": { "type": "boolean", "default": false },
+                "max_length": { "type": "integer", "minimum": 1 },
+                "default": { "type": "string" }
+              },
+              "required": ["type"]
+            },
+            {
+              "properties": {
+                "type": { "const": "form" },
+                "schema": { "$ref": "./common.schema.json#/$defs/JsonSchemaDocument" }
+              },
+              "required": ["type", "schema"]
+            }
+          ]
+        }
+      ]
+    },
+    "PreviewBlock": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "text"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "markdown" },
+            "text": { "type": "string", "maxLength": 100000 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "value"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "json" },
+            "value": {}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "asset"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "image" },
+            "asset": { "$ref": "./data.schema.json#/$defs/AssetRef" },
+            "caption": { "type": "string", "maxLength": 500 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "asset"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "video" },
+            "asset": { "$ref": "./data.schema.json#/$defs/AssetRef" },
+            "caption": { "type": "string", "maxLength": 500 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "asset"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "audio" },
+            "asset": { "$ref": "./data.schema.json#/$defs/AssetRef" },
+            "caption": { "type": "string", "maxLength": 500 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "asset"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "file" },
+            "asset": { "$ref": "./data.schema.json#/$defs/AssetRef" },
+            "caption": { "type": "string", "maxLength": 500 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "columns", "rows"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "table" },
+            "columns": { "type": "array", "items": { "type": "string", "maxLength": 80 }, "minItems": 1 },
+            "rows": {
+              "type": "array",
+              "items": { "type": "array", "items": { "type": ["string", "number", "boolean", "null"] } }
+            }
+          }
+        }
+      ]
+    },
+    "InteractionSchema": {
+      "type": "object",
+      "required": ["title", "fields"],
+      "additionalProperties": false,
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "preview": { "type": "array", "items": { "$ref": "#/$defs/PreviewBlock" }, "maxItems": 32 },
+        "fields": { "type": "array", "items": { "$ref": "#/$defs/InteractionField" }, "minItems": 1, "maxItems": 64 },
+        "submit_label": { "type": "string", "maxLength": 60 },
+        "comment": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "placeholder": { "type": "string", "maxLength": 200 },
+            "max_length": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "allow_cancel": { "type": "boolean", "default": true }
+      }
+    },
+    "DeclarativeFieldBase": {
+      "type": "object",
+      "required": ["key", "type", "label"],
+      "properties": {
+        "key": { "type": "string", "pattern": "^[a-zA-Z_][a-zA-Z0-9_.]{0,127}$" },
+        "type": { "type": "string" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "required": { "type": "boolean", "default": false },
+        "default": {},
+        "visible_if": {
+          "type": "object",
+          "required": ["key", "equals"],
+          "additionalProperties": false,
+          "properties": {
+            "key": { "type": "string", "maxLength": 128 },
+            "equals": {}
+          }
+        }
+      }
+    },
+    "DeclarativeField": {
+      "allOf": [
+        { "$ref": "#/$defs/DeclarativeFieldBase" },
+        {
+          "oneOf": [
+            {
+              "properties": { "type": { "const": "text" }, "placeholder": { "type": "string", "maxLength": 200 }, "max_length": { "type": "integer", "minimum": 1 } },
+              "required": ["type"]
+            },
+            {
+              "properties": {
+                "type": { "const": "textarea" },
+                "placeholder": { "type": "string", "maxLength": 200 },
+                "rows": { "type": "integer", "minimum": 1, "maximum": 40 },
+                "max_length": { "type": "integer", "minimum": 1 }
+              },
+              "required": ["type"]
+            },
+            {
+              "properties": { "type": { "const": "number" }, "minimum": { "type": "number" }, "maximum": { "type": "number" }, "step": { "type": "number", "exclusiveMinimum": 0 } },
+              "required": ["type"]
+            },
+            {
+              "properties": { "type": { "const": "slider" }, "minimum": { "type": "number" }, "maximum": { "type": "number" }, "step": { "type": "number", "exclusiveMinimum": 0 } },
+              "required": ["type", "minimum", "maximum"]
+            },
+            {
+              "properties": { "type": { "const": "switch" } },
+              "required": ["type"]
+            },
+            {
+              "properties": {
+                "type": { "const": "select" },
+                "options": { "type": "array", "items": { "$ref": "#/$defs/InteractionOption" }, "minItems": 1 }
+              },
+              "required": ["type", "options"]
+            },
+            {
+              "properties": {
+                "type": { "const": "multiselect" },
+                "options": { "type": "array", "items": { "$ref": "#/$defs/InteractionOption" }, "minItems": 1 }
+              },
+              "required": ["type", "options"]
+            },
+            {
+              "properties": {
+                "type": { "const": "file" },
+                "mime_types": { "type": "array", "items": { "type": "string", "maxLength": 120 } },
+                "multiple": { "type": "boolean", "default": false }
+              },
+              "required": ["type"]
+            },
+            {
+              "properties": { "type": { "const": "json" }, "rows": { "type": "integer", "minimum": 1, "maximum": 40 } },
+              "required": ["type"]
+            },
+            {
+              "properties": {
+                "type": { "const": "group" },
+                "fields": { "type": "array", "items": { "$ref": "#/$defs/DeclarativeField" }, "maxItems": 64 }
+              },
+              "required": ["type", "fields"]
+            },
+            {
+              "properties": {
+                "type": { "const": "tabs" },
+                "tabs": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["id", "label", "fields"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" },
+                      "label": { "type": "string", "maxLength": 120 },
+                      "fields": { "type": "array", "items": { "$ref": "#/$defs/DeclarativeField" }, "maxItems": 64 }
+                    }
+                  },
+                  "minItems": 1
+                }
+              },
+              "required": ["type", "tabs"]
+            }
+          ]
+        }
+      ]
+    },
+    "DeclarativeUiSchema": {
+      "type": "object",
+      "required": ["fields"],
+      "additionalProperties": false,
+      "properties": {
+        "fields": { "type": "array", "items": { "$ref": "#/$defs/DeclarativeField" }, "maxItems": 64 },
+        "layout": { "type": "string", "enum": ["stack", "grid", "inline"] }
+      }
+    }
+  }
+}

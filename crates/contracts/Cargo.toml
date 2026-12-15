@@ -1,0 +1,13 @@
+[package]
+name = "kemo-contracts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "KEMO-FLOW-HEAVY P0 contracts: manifest, data/port, events (Rust types mirroring schemas/v1)"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+semver = "1"

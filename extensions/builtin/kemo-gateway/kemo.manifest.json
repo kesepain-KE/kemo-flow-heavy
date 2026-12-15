@@ -1,0 +1,481 @@
+{
+  "schema_version": 1,
+  "id": "kemo.builtin.kemo-gateway",
+  "version": "0.2.0",
+  "display": {
+    "name": "KEMO Gateway 官方通道（内置）",
+    "description": "KEMO-FLOW-HEAVY 独占模型通道：通过注册的「官方 API 适配器 + Agent 运行器 + 进程执行器」接入 KEMO 系列项目共用的 Kemo Gateway（Kemo Protocol 2.0）。网关地址与密钥只由宿主注入；节点不能携带或覆盖凭据，模型目录来自网关实时目录。核心框架不含任何 KEMO 协议或供应商硬编码。",
+    "icon": "model",
+    "category": "builtin",
+    "tags": [
+      "kemo",
+      "gateway",
+      "interop",
+      "llm",
+      "builtin"
+    ]
+  },
+  "compat": {
+    "kemo": ">=0.1.0 <1.0.0"
+  },
+  "permissions": [
+    "workspace.read",
+    "workspace.write",
+    "network",
+    "process.spawn",
+    "secrets.read"
+  ],
+  "resources": {
+    "cpu_millicores": 500,
+    "memory_mb": 256,
+    "network": true
+  },
+  "contributions": [
+    {
+      "kind": "executor",
+      "id": "gateway-executor",
+      "display": {
+        "name": "KEMO Gateway 执行器（常驻）"
+      },
+      "languages": [
+        "javascript"
+      ],
+      "transport": "process",
+      "entry": "runner.js",
+      "protocol": "kemo.contracts/executor/v1",
+      "capabilities": {
+        "streaming": false,
+        "cancel": true,
+        "interaction": false,
+        "artifacts": false,
+        "resume": false,
+        "resident": true
+      }
+    },
+    {
+      "kind": "api_adapter",
+      "id": "kemo-gateway",
+      "display": {
+        "name": "Kemo Gateway 适配器",
+        "description": "通过 Kemo Protocol 2.0 的 /model/models 与 /model/responses 接入 KEMO 系列项目共用的模型网关；协议翻译完全位于注册包内，核心框架只认识「API 适配器」这一抽象。"
+      },
+      "protocol": "kemo-gateway-v2",
+      "execution": {
+        "executor": "kemo.builtin.kemo-gateway/gateway-executor",
+        "entry": "adapters/kemo-gateway.js"
+      },
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "timeout_seconds": {
+            "type": "number",
+            "title": "超时（秒）",
+            "default": 10,
+            "minimum": 1,
+            "maximum": 60
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "kind": "agent_runtime",
+      "id": "kemo-gateway-chat",
+      "display": {
+        "name": "Kemo Gateway 对话运行器",
+        "description": "把 Agent 模块的输入文本与系统提示词编码为 KemoRequest（Kemo Protocol 2.0），调用 Kemo Gateway 的 POST /model/responses 并抽取 assistant 文本输出。"
+      },
+      "execution": {
+        "executor": "kemo.builtin.kemo-gateway/gateway-executor",
+        "entry": "agent/gateway-chat.js"
+      },
+      "capabilities": {
+        "tool_use": "unsupported",
+        "interaction": "unsupported",
+        "resume": "unsupported",
+        "multimodal": "unsupported"
+      },
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": "string",
+            "title": "模型 ID（可选，覆盖 API 配置）",
+            "description": "Kemo Gateway 目录中的公开模型 ID；留空时使用「模型配置」节点中的值。"
+          },
+          "system": {
+            "type": "string",
+            "title": "系统提示词",
+            "default": "你是通过 KEMO Gateway 调用的助手。"
+          },
+          "temperature": {
+            "type": "number",
+            "title": "温度（可选，显式设置才会发送）",
+            "minimum": 0,
+            "maximum": 2
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "kind": "module",
+      "id": "gateway_chat",
+      "display": {
+        "name": "Kemo Gateway 对话",
+        "description": "Agent 模块：输入文本 + 模型配置 → 经 Kemo Gateway 得到模型文本输出；由注册的 kemo-gateway-chat 运行器执行，核心框架不认识 Kemo Protocol。"
+      },
+      "module_type": "agent",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "输入文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "text",
+              "label": "模型输出",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ]
+        },
+        "config_inputs": [
+          {
+            "id": "model",
+            "label": "模型配置",
+            "module_type": "api_config",
+            "required": true
+          }
+        ]
+      },
+      "implementation": {
+        "type": "agent_runtime",
+        "runtime": "kemo.builtin.kemo-gateway/kemo-gateway-chat"
+      },
+      "limits": {
+        "timeout_seconds": 600
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "网关调用参数",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "model": {
+                "type": "string",
+                "title": "模型 ID（可选）",
+                "description": "留空时使用左侧「API 配置」节点的 model；网关模型目录可通过探活模块或 /api/models/probe 查看。",
+                "x-ui-widget": "text"
+              },
+              "system": {
+                "type": "string",
+                "title": "系统提示词",
+                "default": "你是通过 KEMO Gateway 调用的助手。",
+                "x-ui-widget": "textarea"
+              },
+              "temperature": {
+                "type": "number",
+                "title": "温度",
+                "default": 0.7,
+                "minimum": 0,
+                "maximum": 2
+              },
+              "image_url": {
+                "type": "string",
+                "title": "图片输入（URL / data URL）",
+                "default": "",
+                "description": "可选。http(s):// 或 data:image/... 开头的图片地址，会作为 image content part 与文本一起发送（Kemo Protocol 2.0 多模态输入）。工具调用模式下忽略此项。",
+                "x-ui-widget": "text"
+              },
+              "stream": {
+                "type": "boolean",
+                "title": "流式响应（SSE）",
+                "default": false,
+                "description": "打开后按 Kemo SSE 事件流增量接收；节点输出仍是完整文本，日志记录增量数与首字延迟。启用工具时自动改用非流式多轮请求。"
+              },
+              "tools": {
+                "type": "string",
+                "title": "启用工具（逗号分隔）",
+                "default": "",
+                "description": "留空关闭工具调用。内置工具：kemo_now（当前时间）、kemo_math（四则运算）、kemo_echo（回显）。工具定义与执行都在注册包内。"
+              },
+              "tool_choice": {
+                "type": "string",
+                "title": "工具选择策略",
+                "enum": ["auto", "required"],
+                "default": "auto",
+                "description": "auto：模型自行决定；required：强制至少调用一次工具。"
+              },
+              "max_tool_rounds": {
+                "type": "number",
+                "title": "工具循环上限",
+                "default": 4,
+                "minimum": 1,
+                "maximum": 8,
+                "description": "工具调用轮数上限，超过后节点失败，避免死循环。"
+              },
+              "timeout_seconds": {
+                "type": "number",
+                "title": "流式/工具超时（秒）",
+                "default": 120,
+                "minimum": 1,
+                "maximum": 600,
+                "description": "仅流式或工具调用模式使用；首字慢或长回答时调大。非流式沿用「API 配置」节点的超时。"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "gateway_probe",
+      "display": {
+        "name": "Kemo Gateway 探活",
+        "description": "调用注册的 Kemo Gateway 适配器列出网关键视角下的模型目录并测量延迟；可独立在工作流中使用。"
+      },
+      "module_type": "script",
+      "contract": {
+        "ports": {
+          "inputs": [],
+          "outputs": [
+            {
+              "id": "result",
+              "label": "探活结果",
+              "data_type": "object",
+              "dimension": "single",
+              "required": true
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.kemo-gateway/gateway-executor",
+        "entry": "modules/gateway-probe.js"
+      },
+      "limits": {
+        "timeout_seconds": 30,
+        "max_output_bytes": 1048576
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "Gateway",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "timeout_seconds": {
+                "type": "number",
+                "title": "超时（秒）",
+                "default": 10,
+                "minimum": 1,
+                "maximum": 60
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "gateway_embedding",
+      "display": {
+        "name": "Kemo Gateway 向量化",
+        "description": "脚本模块：文本 → Kemo Protocol 2.0 POST /model/embeddings 向量；模型与密钥来自「模型配置」节点，输出向量空间 ID、维度与向量数组。"
+      },
+      "module_type": "script",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "输入文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "embedding",
+              "label": "向量结果",
+              "data_type": "object",
+              "dimension": "single",
+              "required": true
+            }
+          ]
+        },
+        "config_inputs": [
+          {
+            "id": "model",
+            "label": "模型配置",
+            "module_type": "api_config",
+            "required": true
+          }
+        ]
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.kemo-gateway/gateway-executor",
+        "entry": "modules/embedding.js"
+      },
+      "limits": {
+        "timeout_seconds": 60,
+        "max_output_bytes": 4194304
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "向量化参数",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "model": {
+                "type": "string",
+                "title": "模型 ID（可选）",
+                "description": "留空时使用「模型配置」节点的 model；目录可用探活模块或 /api/models/probe 查看。",
+                "x-ui-widget": "text"
+              },
+              "input_type": {
+                "type": "string",
+                "title": "输入类型",
+                "enum": ["document", "query"],
+                "default": "document",
+                "description": "document：入库用；query：检索查询用（部分模型的查询/文档向量空间不同）。"
+              },
+              "dimensions": {
+                "type": "number",
+                "title": "向量维度（可选）",
+                "minimum": 1,
+                "maximum": 4096,
+                "description": "留空使用网关默认维度；部分模型支持降维。"
+              },
+              "normalize": {
+                "type": "boolean",
+                "title": "归一化向量",
+                "default": false
+              },
+              "timeout_seconds": {
+                "type": "number",
+                "title": "超时（秒）",
+                "default": 30,
+                "minimum": 1,
+                "maximum": 600
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "gateway_rerank",
+      "display": {
+        "name": "Kemo Gateway 重排",
+        "description": "脚本模块：查询 + 候选文档 → Kemo Protocol 2.0 POST /model/rerank 重排；documents 端口按行拆分为候选文档，输出排序后的相关度结果。"
+      },
+      "module_type": "script",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "查询",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            },
+            {
+              "id": "documents",
+              "label": "候选文档",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "ranking",
+              "label": "重排结果",
+              "data_type": "object",
+              "dimension": "single",
+              "required": true
+            }
+          ]
+        },
+        "config_inputs": [
+          {
+            "id": "model",
+            "label": "模型配置",
+            "module_type": "api_config",
+            "required": true
+          }
+        ]
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.kemo-gateway/gateway-executor",
+        "entry": "modules/rerank.js"
+      },
+      "limits": {
+        "timeout_seconds": 60,
+        "max_output_bytes": 4194304
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "重排参数",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "model": {
+                "type": "string",
+                "title": "模型 ID（可选）",
+                "description": "留空时使用「模型配置」节点的 model。",
+                "x-ui-widget": "text"
+              },
+              "top_n": {
+                "type": "number",
+                "title": "保留条数",
+                "default": 3,
+                "minimum": 1,
+                "maximum": 50,
+                "description": "返回分数最高的前 N 条候选。"
+              },
+              "return_documents": {
+                "type": "boolean",
+                "title": "返回文档原文",
+                "default": true
+              },
+              "timeout_seconds": {
+                "type": "number",
+                "title": "超时（秒）",
+                "default": 30,
+                "minimum": 1,
+                "maximum": 600
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    }
+  ]
+}

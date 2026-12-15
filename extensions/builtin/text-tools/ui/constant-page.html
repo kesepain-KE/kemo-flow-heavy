@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>文本工具页面 · 扩展包提供</title>
+    <style>
+      :root {
+        font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+        color: #1f1f1f;
+        background: #fbfbfb;
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; padding: 18px 20px 24px; min-height: 100vh; }
+      .head { display: flex; align-items: baseline; gap: 10px; }
+      .title { font-size: 15px; font-weight: 600; }
+      .sub { font-size: 11px; color: #777; }
+      .meta { display: flex; flex-wrap: wrap; gap: 14px; margin: 14px 0 10px; font-size: 12px; color: #555; }
+      .meta b { color: #1f1f1f; font-weight: 600; }
+      .value { border: 1px solid #e3e3e3; border-radius: 8px; background: #fff; padding: 10px 12px; font-size: 13px; white-space: pre-wrap; word-break: break-word; min-height: 44px; }
+      .actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }
+      button { font: inherit; font-size: 12px; padding: 6px 12px; border: 1px solid #d9d9d9; border-radius: 7px; background: #fff; cursor: pointer; }
+      button.primary { background: #1f1f1f; border-color: #1f1f1f; color: #fff; }
+      button:disabled { opacity: 0.45; cursor: default; }
+      .events { border: 1px solid #ececec; border-radius: 8px; padding: 8px 10px; font-size: 11px; line-height: 1.6; color: #555; background: #fff; max-height: 160px; overflow: auto; }
+      .status { display: flex; align-items: center; gap: 6px; margin-top: 12px; font-size: 11px; color: #777; }
+      .dot { width: 6px; height: 6px; border-radius: 50%; background: #f59e0b; }
+      .status.ready .dot { background: #16a34a; }
+      .result { margin-top: 10px; font-size: 12px; color: #555; white-space: pre-wrap; }
+    </style>
+  </head>
+  <body>
+    <div class="head">
+      <span class="title">文本工具页面</span>
+      <span class="sub">page 挂载点 · 由 kemo.builtin.text-tools 注册包提供</span>
+    </div>
+    <div class="meta">
+      <span>运行状态 <b id="run-state">—</b></span>
+      <span>事件总数 <b id="event-count">0</b></span>
+      <span>桥协议 <b>kemo.contracts/ui-bridge/v1</b></span>
+    </div>
+    <div class="value" id="text">等待宿主注入配置…</div>
+    <div class="actions">
+      <button id="run" class="primary" disabled>请求运行</button>
+      <button id="dialog" disabled>打开弹窗</button>
+      <button id="unknown" disabled>请求未知动作</button>
+    </div>
+    <div class="events" id="events">等待运行事件…</div>
+    <div class="status" id="status"><span class="dot"></span><span id="status-text">等待宿主握手…</span></div>
+    <div class="result" id="result"></div>
+    <script>
+      ;(() => {
+        const PROTOCOL = 'kemo.contracts/ui-bridge/v1'
+        const textEl = document.getElementById('text')
+        const runStateEl = document.getElementById('run-state')
+        const countEl = document.getElementById('event-count')
+        const eventsEl = document.getElementById('events')
+        const resultEl = document.getElementById('result')
+        const status = document.getElementById('status')
+        const statusText = document.getElementById('status-text')
+        const buttons = {
+          run: document.getElementById('run'),
+          dialog: document.getElementById('dialog'),
+          unknown: document.getElementById('unknown'),
+        }
+        let connected = false
+        let eventCount = 0
+        const recent = []
+
+        const setStatus = (ready, text) => {
+          status.classList.toggle('ready', ready)
+          status.classList.toggle('connected', ready)
+          statusText.textContent = text
+        }
+        const setButtons = (enabled) => {
+          for (const button of Object.values(buttons)) button.disabled = !enabled
+        }
+        const post = (message) => {
+          if (window.parent === window) return
+          window.parent.postMessage({ protocol: PROTOCOL, ...message }, '*')
+        }
+        const requestAction = (action, args) => {
+          resultEl.textContent = `已请求动作：${action}`
+          post({ type: 'action', action, args: args || {} })
+        }
+        const renderEvents = () => {
+          countEl.textContent = String(eventCount)
+          eventsEl.textContent = recent.length ? recent.join('\n') : '暂无事件'
+        }
+        const applyConfig = (config) => {
+          if (!config || typeof config !== 'object') return
+          const value = config.value
+          if (typeof value === 'string') textEl.textContent = value || '（空文本）'
+        }
+        const applyState = (runtime) => {
+          if (!runtime || typeof runtime !== 'object') return
+          if (typeof runtime.run_state === 'string') runStateEl.textContent = runtime.run_state
+          if (typeof runtime.event_count === 'number') {
+            eventCount = runtime.event_count
+            renderEvents()
+          }
+        }
+        const handle = (message) => {
+          if (!message || message.protocol !== PROTOCOL) return
+          if (message.type === 'init') {
+            if (connected) return
+            connected = true
+            applyConfig(message.context && message.context.config)
+            applyState(message.context && message.context.runtime)
+            renderEvents()
+            post({ type: 'ready' })
+            setStatus(true, '已连接宿主')
+            setButtons(true)
+          } else if (message.type === 'state') {
+            applyConfig(message.config)
+            applyState(message.runtime)
+          } else if (message.type === 'config_changed') {
+            applyConfig(message.config)
+          } else if (message.type === 'event') {
+            const events = Array.isArray(message.events) ? message.events : []
+            eventCount += events.length
+            for (const event of events) {
+              const label = `${event.seq ?? '?'} · ${event.type ?? 'event'}`
+              recent.push(label)
+              if (recent.length > 6) recent.shift()
+            }
+            renderEvents()
+          } else if (message.type === 'action_result') {
+            resultEl.textContent = message.ok ? `动作完成：${message.action}` : `动作被拒绝：${message.action} · ${message.error}`
+          } else if (message.type === 'notify') {
+            resultEl.textContent = String(message.message ?? '')
+          } else if (message.type === 'dispose') {
+            connected = false
+            setButtons(false)
+            setStatus(false, '已断开')
+          }
+        }
+        window.addEventListener('message', (event) => handle(event.data))
+        buttons.run.addEventListener('click', () => requestAction('run_workflow'))
+        buttons.dialog.addEventListener('click', () => requestAction('open_dialog', { dialog: '文本工具弹窗' }))
+        buttons.unknown.addEventListener('click', () => requestAction('request_export'))
+        const timer = setInterval(() => {
+          if (connected) {
+            clearInterval(timer)
+            return
+          }
+          post({ type: 'ready' })
+        }, 600)
+        const ro = new ResizeObserver(() => post({ type: 'resize', height: document.body.scrollHeight }))
+        ro.observe(document.body)
+      })()
+    </script>
+  </body>
+</html>

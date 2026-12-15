@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kemo-flow.dev/schemas/v1/common.schema.json",
+  "title": "KEMO-FLOW-HEAVY common definitions (v1)",
+  "description": "五套 P0 契约共用的标识、版本、展示、依赖、权限与资源定义。",
+  "$defs": {
+    "PackageId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9._-]{2,127}$",
+      "description": "注册包全局唯一 ID，反向域名风格，全小写，例如 kemo.builtin.text-tools。"
+    },
+    "ContributionId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9._-]{0,63}$",
+      "description": "包内唯一的贡献 ID（小写 slug）。"
+    },
+    "QualifiedRef": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9._-]{2,127}/[a-z][a-z0-9._-]{0,63}$",
+      "description": "跨包能力引用：<PackageId>/<ContributionId>。"
+    },
+    "OpaqueId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+      "description": "运行期不透明 ID（run/node/artifact/secret 等）。"
+    },
+    "SemVer": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"
+    },
+    "VersionRange": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "语义化版本范围表达式，例如 >=0.1.0 <1.0.0。"
+    },
+    "Display": {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 500 },
+        "icon": { "type": "string", "maxLength": 120, "description": "图标 ID 或资源相对路径。" },
+        "category": { "type": "string", "maxLength": 60 },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 40 },
+          "maxItems": 20,
+          "uniqueItems": true
+        },
+        "homepage": { "type": "string", "format": "uri" }
+      }
+    },
+    "Dependency": {
+      "type": "object",
+      "required": ["ref", "version"],
+      "additionalProperties": false,
+      "properties": {
+        "ref": { "$ref": "#/$defs/QualifiedRef" },
+        "version": { "$ref": "#/$defs/VersionRange" },
+        "optional": { "type": "boolean", "default": false }
+      }
+    },
+    "Permission": {
+      "type": "string",
+      "enum": [
+        "workspace.read",
+        "workspace.write",
+        "fs.read",
+        "fs.write",
+        "network",
+        "process.spawn",
+        "secrets.read",
+        "tools.invoke",
+        "device.access",
+        "control.flow",
+        "assets.write"
+      ],
+      "description": "声明式权限；宿主按安装来源与运行策略裁决，声明不等于授权。"
+    },
+    "ResourceEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cpu_millicores": { "type": "integer", "minimum": 0 },
+        "memory_mb": { "type": "integer", "minimum": 0 },
+        "gpu": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "count": { "type": "integer", "minimum": 0 },
+            "vram_mb": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "disk_mb": { "type": "integer", "minimum": 0 },
+        "network": { "type": "boolean", "default": false },
+        "slots": { "type": "integer", "minimum": 1 },
+        "exclusive": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 64 },
+          "uniqueItems": true,
+          "description": "需要互斥的资源键，例如 gpu:0、workspace:<id>。"
+        }
+      }
+    },
+    "JsonSchemaDocument": {
+      "type": "object",
+      "description": "JSON Schema 2020-12 文档；宿主只保证其支持的关键字子集，不支持的关键字在加载时告警。"
+    }
+  }
+}

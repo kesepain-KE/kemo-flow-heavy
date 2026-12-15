@@ -1,0 +1,885 @@
+{
+  "schema_version": 1,
+  "id": "kemo.builtin.text-tools",
+  "version": "0.3.0",
+  "display": {
+    "name": "文本工具（内置）",
+    "description": "演示注册包：数值常量、大小写转换、报告生成与人工审批交互，仅通过扩展包贡献执行逻辑与模块契约。",
+    "icon": "text",
+    "category": "builtin",
+    "tags": [
+      "demo",
+      "text",
+      "builtin"
+    ]
+  },
+  "compat": {
+    "kemo": ">=0.1.0 <1.0.0"
+  },
+  "permissions": [
+    "workspace.read",
+    "workspace.write",
+    "process.spawn"
+  ],
+  "resources": {
+    "cpu_millicores": 500,
+    "memory_mb": 128,
+    "network": false
+  },
+  "contributions": [
+    {
+      "kind": "executor",
+      "id": "node-executor",
+      "display": {
+        "name": "Node 文本执行器"
+      },
+      "languages": [
+        "javascript"
+      ],
+      "transport": "process",
+      "entry": "runner.js",
+      "protocol": "kemo.contracts/executor/v1",
+      "capabilities": {
+        "streaming": true,
+        "cancel": true,
+        "interaction": true,
+        "artifacts": true,
+        "resume": false,
+        "resident": true
+      }
+    },
+    {
+      "kind": "script",
+      "id": "word-count",
+      "display": {
+        "name": "词数统计脚本"
+      },
+      "language": "javascript",
+      "entry": "scripts/word-count.js",
+      "executor": "kemo.builtin.text-tools/node-executor",
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "unit": {
+            "type": "string",
+            "title": "统计单位",
+            "enum": [
+              "word",
+              "char"
+            ],
+            "default": "word"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "kind": "agent_runtime",
+      "id": "echo-agent",
+      "display": {
+        "name": "Echo Agent 运行器",
+        "description": "Phase 1 演示运行器：遵循 Executor Protocol 的最小 Agent 运行器，验证 agent 模块可完全由注册包接入。"
+      },
+      "execution": {
+        "executor": "kemo.builtin.text-tools/node-executor",
+        "entry": "agent/echo-agent.js"
+      },
+      "capabilities": {
+        "tool_use": "unsupported",
+        "interaction": "supported",
+        "resume": "unsupported",
+        "multimodal": "unsupported"
+      },
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "title": "运行模式",
+            "enum": [
+              "echo"
+            ],
+            "default": "echo"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "kind": "module",
+      "id": "constant",
+      "display": {
+        "name": "文本常量"
+      },
+      "module_type": "input",
+      "contract": {
+        "ports": {
+          "inputs": [],
+          "outputs": [
+            {
+              "id": "text",
+              "label": "文本",
+              "data_type": "string",
+              "dimension": "single"
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.text-tools/node-executor",
+        "entry": "modules/constant.js"
+      },
+      "limits": {
+        "timeout_seconds": 15,
+        "max_output_bytes": 1048576
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "文本内容",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "value": {
+                "type": "string",
+                "title": "文本内容",
+                "default": "",
+                "x-ui-widget": "textarea"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        {
+          "mount": "inspector",
+          "kind": "component",
+          "title": "文本内容（扩展 Bridge 面板）",
+          "entry": "ui/constant-editor.html",
+          "priority": 40
+        },
+        {
+          "mount": "console_tab",
+          "kind": "component",
+          "title": "运行视图",
+          "entry": "ui/constant-viewer.html",
+          "priority": 30
+        },
+        {
+          "mount": "global_panel",
+          "kind": "component",
+          "title": "文本工具总览",
+          "entry": "ui/constant-viewer.html",
+          "priority": 20
+        },
+        {
+          "mount": "page",
+          "kind": "component",
+          "title": "文本工具页面",
+          "entry": "ui/constant-page.html",
+          "priority": 50
+        },
+        {
+          "mount": "dialog",
+          "kind": "component",
+          "title": "文本工具弹窗",
+          "entry": "ui/constant-dialog.html",
+          "priority": 50
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "upper",
+      "display": {
+        "name": "文本大写"
+      },
+      "module_type": "script",
+      "cacheable": true,
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "text",
+              "label": "文本",
+              "data_type": "string",
+              "dimension": "single"
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.text-tools/node-executor",
+        "entry": "modules/upper.js"
+      },
+      "limits": {
+        "timeout_seconds": 15,
+        "max_output_bytes": 1048576
+      }
+    },
+    {
+      "kind": "module",
+      "id": "lower",
+      "display": {
+        "name": "文本小写"
+      },
+      "module_type": "script",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "text",
+              "label": "文本",
+              "data_type": "string",
+              "dimension": "single"
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.text-tools/node-executor",
+        "entry": "modules/lower.js"
+      },
+      "limits": {
+        "timeout_seconds": 15,
+        "max_output_bytes": 1048576
+      }
+    },
+    {
+      "kind": "module",
+      "id": "flaky",
+      "display": {
+        "name": "瞬时失败演示"
+      },
+      "module_type": "script",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "text",
+              "label": "文本",
+              "data_type": "string",
+              "dimension": "single"
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.text-tools/node-executor",
+        "entry": "modules/flaky.js"
+      },
+      "limits": {
+        "timeout_seconds": 15,
+        "max_output_bytes": 1048576,
+        "max_retries": 2
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "失败注入",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "behavior": {
+                "type": "object",
+                "title": "失败注入",
+                "properties": {
+                  "fail_times": {
+                    "type": "number",
+                    "title": "前 N 次尝试失败",
+                    "description": "runner 在 attempt <= N 时返回可重试错误",
+                    "default": 0,
+                    "minimum": 0,
+                    "maximum": 10
+                  }
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "slow",
+      "display": {
+        "name": "慢速透传"
+      },
+      "module_type": "script",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "text",
+              "label": "文本",
+              "data_type": "string",
+              "dimension": "single"
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.text-tools/node-executor",
+        "entry": "modules/slow.js"
+      },
+      "limits": {
+        "timeout_seconds": 15,
+        "max_output_bytes": 1048576,
+        "max_concurrency": 1
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "延迟",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "ms": {
+                "type": "number",
+                "title": "延迟毫秒",
+                "default": 150,
+                "minimum": 0,
+                "maximum": 5000
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "report",
+      "display": {
+        "name": "文本报告"
+      },
+      "module_type": "output",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "report",
+              "label": "报告文件",
+              "data_type": "file",
+              "dimension": "single"
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.text-tools/node-executor",
+        "entry": "modules/report.js"
+      },
+      "limits": {
+        "timeout_seconds": 15,
+        "max_output_bytes": 1048576
+      }
+    },
+    {
+      "kind": "module",
+      "id": "approve",
+      "display": {
+        "name": "人工审批"
+      },
+      "module_type": "decision",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "待审批文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "text_out",
+              "label": "审批结果",
+              "data_type": "string",
+              "dimension": "single"
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.text-tools/node-executor",
+        "entry": "modules/approve.js"
+      },
+      "limits": {
+        "timeout_seconds": 180,
+        "max_output_bytes": 1048576
+      }
+    },
+    {
+      "kind": "module",
+      "id": "router",
+      "display": {
+        "name": "条件路由"
+      },
+      "module_type": "decision",
+      "contract": {
+        "ports": {
+          "inputs": [],
+          "outputs": []
+        },
+        "control": {
+          "emits": [
+            "route"
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.text-tools/node-executor",
+        "entry": "modules/router.js"
+      },
+      "limits": {
+        "timeout_seconds": 15,
+        "max_output_bytes": 1048576
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "分支",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "route": {
+                "type": "string",
+                "title": "分支",
+                "enum": [
+                  "left",
+                  "right"
+                ],
+                "default": "left",
+                "x-ui-widget": "select"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "loop_gate",
+      "display": {
+        "name": "回环闸门"
+      },
+      "module_type": "decision",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "输入文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": []
+        },
+        "control": {
+          "emits": [
+            "route"
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.text-tools/node-executor",
+        "entry": "modules/gate.js"
+      },
+      "limits": {
+        "timeout_seconds": 15,
+        "max_output_bytes": 1048576
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "回环",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "route": {
+                "type": "string",
+                "title": "回环分支键",
+                "default": "retry",
+                "x-ui-widget": "text"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "word_count",
+      "display": {
+        "name": "词数统计"
+      },
+      "module_type": "script",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "输入文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "count",
+              "label": "计数",
+              "data_type": "integer",
+              "dimension": "single",
+              "required": true
+            },
+            {
+              "id": "summary",
+              "label": "摘要",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "script",
+        "script": "kemo.builtin.text-tools/word-count"
+      },
+      "limits": {
+        "timeout_seconds": 30,
+        "max_output_bytes": 1048576
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "统计单位",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "unit": {
+                "type": "string",
+                "title": "统计单位",
+                "enum": [
+                  "word",
+                  "char"
+                ],
+                "default": "word",
+                "x-ui-widget": "select"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "prompt_template",
+      "display": {
+        "name": "提示词配置"
+      },
+      "module_type": "prompt",
+      "contract": {
+        "ports": {
+          "inputs": [],
+          "outputs": [
+            {
+              "id": "config",
+              "label": "配置输出",
+              "data_type": "object",
+              "dimension": "single",
+              "required": true,
+              "default": {
+                "system": "你是 KEMO 助手。",
+                "user": "请总结：{{text}}"
+              }
+            }
+          ]
+        }
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "提示词",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "system": {
+                "type": "string",
+                "title": "系统提示词",
+                "default": "你是 KEMO 助手。",
+                "x-ui-widget": "textarea"
+              },
+              "user": {
+                "type": "string",
+                "title": "用户提示词",
+                "default": "请总结：{{text}}",
+                "x-ui-widget": "textarea"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "api_config",
+      "display": {
+        "name": "KEMO 网关配置"
+      },
+      "module_type": "api_config",
+      "contract": {
+        "ports": {
+          "inputs": [],
+          "outputs": [
+            {
+              "id": "config",
+              "label": "配置输出",
+              "data_type": "object",
+              "dimension": "single",
+              "required": true,
+              "default": {
+                "model": ""
+              }
+            }
+          ]
+        }
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "官方模型",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "model": {
+                "type": "string",
+                "title": "模型（来自 KEMO Gateway 目录）",
+                "x-ui-widget": "model-select"
+              },
+              "temperature": {
+                "type": "number",
+                "title": "温度（可选，显式设置才会发送）",
+                "minimum": 0,
+                "maximum": 2
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "compose",
+      "display": {
+        "name": "配置组装"
+      },
+      "module_type": "script",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "输入文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "text",
+              "label": "组装结果",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ]
+        },
+        "config_inputs": [
+          {
+            "id": "prompt",
+            "label": "提示词配置",
+            "module_type": "prompt",
+            "required": true
+          },
+          {
+            "id": "api",
+            "label": "API 配置",
+            "module_type": "api_config",
+            "required": true
+          }
+        ]
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.text-tools/node-executor",
+        "entry": "modules/compose.js"
+      },
+      "limits": {
+        "timeout_seconds": 30,
+        "max_output_bytes": 1048576
+      }
+    },
+    {
+      "kind": "module",
+      "id": "agent_echo",
+      "display": {
+        "name": "Echo Agent",
+        "description": "通过注册的 Agent Runtime 执行的示例 Agent 模块。"
+      },
+      "module_type": "agent",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "输入文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "summary",
+              "label": "Agent 输出",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ]
+        },
+        "config_inputs": [
+          {
+            "id": "model",
+            "label": "模型配置",
+            "module_type": "api_config",
+            "required": false
+          }
+        ]
+      },
+      "implementation": {
+        "type": "agent_runtime",
+        "runtime": "kemo.builtin.text-tools/echo-agent"
+      },
+      "limits": {
+        "timeout_seconds": 30
+      }
+    },
+    {
+      "kind": "module",
+      "id": "text_pipeline",
+      "display": {
+        "name": "文本处理管线",
+        "description": "把一个完整内嵌工作流（版本锁定）封装为可复用模块。"
+      },
+      "module_type": "subworkflow",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "输入文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "text",
+              "label": "管线输出",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "subworkflow",
+        "workflow": "workflows/pipeline.json",
+        "version": "1.0.0",
+        "max_depth": 4,
+        "max_nodes": 100
+      },
+      "limits": {
+        "timeout_seconds": 30
+      }
+    }
+  ]
+}

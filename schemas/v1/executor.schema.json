@@ -1,0 +1,339 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kemo-flow.dev/schemas/v1/executor.schema.json",
+  "title": "KEMO-FLOW-HEAVY executor protocol (v1)",
+  "description": "宿主核心与外部执行器之间的双向协议。process 传输使用 NDJSON：stdout 每行一条 JSON 消息，stderr 仅作诊断；宿主强制行大小与输出字节上限。握手顺序：执行器先发 hello，核心回 hello_ack，随后才可派发 execute。",
+  "$defs": {
+    "ProtocolVersion": { "const": "kemo.contracts/executor/v1" },
+    "ExecutorErrorCode": {
+      "type": "string",
+      "enum": [
+        "EXECUTOR_PROTOCOL_ERROR",
+        "EXECUTOR_CRASH",
+        "EXECUTOR_TIMEOUT",
+        "EXECUTOR_UNAVAILABLE",
+        "INVALID_INPUT",
+        "INVALID_OUTPUT",
+        "CONFIG_INVALID",
+        "PERMISSION_DENIED",
+        "RESOURCE_EXHAUSTED",
+        "CANCELLED",
+        "INTERACTION_FAILED",
+        "CONTRACT_VIOLATION",
+        "INTERNAL_ERROR"
+      ]
+    },
+    "ExecutorError": {
+      "type": "object",
+      "required": ["code", "message", "retryable"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "$ref": "#/$defs/ExecutorErrorCode" },
+        "message": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "retryable": { "type": "boolean" },
+        "details": { "type": "object" },
+        "cause": { "type": "string", "maxLength": 2000 }
+      }
+    },
+    "ExecutorCapabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "streaming": { "type": "boolean", "description": "是否支持 progress 流式上报。" },
+        "cancel": { "type": "boolean", "description": "是否支持协作式取消。" },
+        "interaction": { "type": "boolean", "description": "是否支持执行中请求人工交互。" },
+        "resident": { "type": "boolean", "description": "是否声明可常驻复用（宿主可跨执行复用同一进程）。" },
+        "artifacts": { "type": "boolean", "description": "是否产出 staged 文件。" },
+        "resume": { "type": "boolean", "description": "进程崩溃后是否支持原地恢复。" }
+      }
+    },
+    "ExecutorLimits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_concurrency": { "type": "integer", "minimum": 1 },
+        "max_output_bytes": { "type": "integer", "minimum": 0 },
+        "max_log_bytes": { "type": "integer", "minimum": 0 },
+        "max_line_bytes": { "type": "integer", "minimum": 1024 }
+      }
+    },
+    "EnvMap": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "MaterializedAsset": {
+      "type": "object",
+      "required": ["path"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string", "description": "宿主为本次执行物化出的只读本地路径。" },
+        "sha256": { "type": "string", "maxLength": 80 },
+        "mime_type": { "type": "string", "maxLength": 120 },
+        "size_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "StagedFile": {
+      "type": "object",
+      "required": ["staged_file"],
+      "additionalProperties": false,
+      "properties": {
+        "staged_file": {
+          "type": "string",
+          "description": "相对 context.output_dir 的产物路径；不得使用绝对路径或 .. 穿越。"
+        },
+        "mime_type": { "type": "string", "maxLength": 120 },
+        "file_name": { "type": "string", "maxLength": 255 },
+        "metadata": { "type": "object" }
+      }
+    },
+    "ExecutionBinding": {
+      "type": "object",
+      "required": ["executor", "entry"],
+      "additionalProperties": false,
+      "properties": {
+        "executor": { "$ref": "./common.schema.json#/$defs/QualifiedRef" },
+        "entry": { "type": "string", "maxLength": 300 },
+        "args": { "type": "array", "items": { "type": "string" }, "maxItems": 32 },
+        "timeout_seconds": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "Hello": {
+      "type": "object",
+      "required": ["type", "protocol", "executor", "languages", "capabilities"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "hello" },
+        "protocol": { "$ref": "#/$defs/ProtocolVersion" },
+        "executor": {
+          "type": "object",
+          "required": ["id", "version"],
+          "additionalProperties": false,
+          "properties": {
+            "id": { "$ref": "./common.schema.json#/$defs/QualifiedRef" },
+            "version": { "$ref": "./common.schema.json#/$defs/SemVer" }
+          }
+        },
+        "languages": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "capabilities": { "$ref": "#/$defs/ExecutorCapabilities" },
+        "limits": { "$ref": "#/$defs/ExecutorLimits" }
+      }
+    },
+    "HelloAck": {
+      "type": "object",
+      "required": ["type", "protocol", "limits"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "hello_ack" },
+        "protocol": { "$ref": "#/$defs/ProtocolVersion" },
+        "limits": { "$ref": "#/$defs/ExecutorLimits" },
+        "rejected_reason": { "type": "string", "maxLength": 500 }
+      }
+    },
+    "Execute": {
+      "type": "object",
+      "required": ["type", "protocol", "request_id", "run_id", "node_id", "binding", "inputs", "outputs_contract", "context"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "execute" },
+        "protocol": { "$ref": "#/$defs/ProtocolVersion" },
+        "request_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "run_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "node_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "attempt": { "type": "integer", "minimum": 1, "default": 1 },
+        "binding": { "$ref": "#/$defs/ExecutionBinding" },
+        "inputs": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": { "$ref": "./data.schema.json#/$defs/DataValue" }
+          },
+          "description": "按端口 ID 分组；single 端口数组长度为 1，list 端口为多项。"
+        },
+        "outputs_contract": {
+          "type": "array",
+          "items": { "$ref": "./data.schema.json#/$defs/Port" },
+          "description": "宿主期望的输出端口声明，执行器返回的输出必须与之一致。"
+        },
+        "config": { "type": "object", "description": "该节点已通过 Schema 校验的用户配置。" },
+        "config_inputs": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "配置总线解析结果（Phase 1）：config input id → 提供方配置。"
+        },
+        "context": {
+          "type": "object",
+          "required": ["workspace_path", "output_dir", "temp_dir"],
+          "additionalProperties": false,
+          "properties": {
+            "workspace_path": { "type": "string" },
+            "output_dir": { "type": "string", "description": "产物必须写入此目录。" },
+            "temp_dir": { "type": "string" },
+            "env": { "$ref": "#/$defs/EnvMap" },
+            "secrets": {
+              "$ref": "#/$defs/EnvMap",
+              "description": "宿主按授权解析后的密钥环境变量；执行器不得写入日志、事件或产物。"
+            },
+            "run_vars": { "type": "object" },
+            "assets": {
+              "type": "object",
+              "additionalProperties": { "$ref": "#/$defs/MaterializedAsset" },
+              "description": "按 asset_id 索引的只读物化路径。"
+            },
+            "limits": { "$ref": "#/$defs/ExecutorLimits" },
+            "deadline_epoch_ms": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "Log": {
+      "type": "object",
+      "required": ["type", "request_id", "level", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "log" },
+        "request_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "level": { "type": "string", "enum": ["debug", "info", "warn", "error"] },
+        "message": { "type": "string", "maxLength": 8000 },
+        "data": { "type": "object" }
+      }
+    },
+    "Progress": {
+      "type": "object",
+      "required": ["type", "request_id"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "progress" },
+        "request_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "percent": { "type": "number", "minimum": 0, "maximum": 100 },
+        "message": { "type": "string", "maxLength": 500 }
+      }
+    },
+    "InteractionRequest": {
+      "type": "object",
+      "required": ["type", "request_id", "interaction_id", "schema"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "interaction_request" },
+        "request_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "interaction_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "schema": { "$ref": "./ui.schema.json#/$defs/InteractionSchema" },
+        "timeout_seconds": { "type": "integer", "minimum": 1 },
+        "default_decision": { "type": "object" }
+      }
+    },
+    "InteractionResponse": {
+      "type": "object",
+      "required": ["type", "request_id", "interaction_id", "decision"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "interaction_response" },
+        "request_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "interaction_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "decision": { "type": "object" }
+      }
+    },
+    "Result": {
+      "type": "object",
+      "required": ["type", "request_id", "outputs"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "result" },
+        "request_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "outputs": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": { "$ref": "./data.schema.json#/$defs/DataValue" }
+          },
+          "description": "媒体/文件类型的 value 必须使用 StagedFile；宿主负责导入 CAS 并改写为 AssetRef。"
+        },
+        "control": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "signal": { "$ref": "./data.schema.json#/$defs/ControlSignal" },
+            "payload": { "type": "object" }
+          }
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "duration_ms": { "type": "integer", "minimum": 0 },
+            "tokens_input": { "type": "integer", "minimum": 0 },
+            "tokens_output": { "type": "integer", "minimum": 0 },
+            "cost_usd": { "type": "number", "minimum": 0 },
+            "artifact_count": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "Error": {
+      "type": "object",
+      "required": ["type", "request_id", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "error" },
+        "request_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "error": { "$ref": "#/$defs/ExecutorError" }
+      }
+    },
+    "Cancel": {
+      "type": "object",
+      "required": ["type", "request_id", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "cancel" },
+        "request_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "reason": { "type": "string", "maxLength": 500 },
+        "deadline_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "Cancelled": {
+      "type": "object",
+      "required": ["type", "request_id"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "cancelled" },
+        "request_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" }
+      }
+    },
+    "Shutdown": {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "shutdown" },
+        "reason": { "type": "string", "maxLength": 500 },
+        "deadline_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ShutdownAck": {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": { "type": { "const": "shutdown_ack" } }
+    },
+    "CoreToExecutor": {
+      "oneOf": [
+        { "$ref": "#/$defs/HelloAck" },
+        { "$ref": "#/$defs/Execute" },
+        { "$ref": "#/$defs/Cancel" },
+        { "$ref": "#/$defs/InteractionResponse" },
+        { "$ref": "#/$defs/Shutdown" }
+      ]
+    },
+    "ExecutorToCore": {
+      "oneOf": [
+        { "$ref": "#/$defs/Hello" },
+        { "$ref": "#/$defs/Log" },
+        { "$ref": "#/$defs/Progress" },
+        { "$ref": "#/$defs/InteractionRequest" },
+        { "$ref": "#/$defs/Result" },
+        { "$ref": "#/$defs/Error" },
+        { "$ref": "#/$defs/Cancelled" },
+        { "$ref": "#/$defs/ShutdownAck" }
+      ]
+    }
+  }
+}

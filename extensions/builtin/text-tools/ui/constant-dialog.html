@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>文本工具弹窗 · 扩展包提供</title>
+    <style>
+      :root {
+        font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+        color: #1f1f1f;
+        background: #fff;
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; padding: 14px 16px 18px; }
+      .title { font-size: 14px; font-weight: 600; }
+      .sub { margin-top: 4px; font-size: 11px; color: #777; }
+      .panel { margin-top: 12px; border: 1px solid #ececec; border-radius: 8px; background: #fcfcfc; padding: 10px 12px; font-size: 12px; line-height: 1.7; color: #444; }
+      .key { color: #888; }
+      .actions { display: flex; gap: 8px; margin-top: 14px; }
+      button { font: inherit; font-size: 12px; padding: 6px 12px; border: 1px solid #d9d9d9; border-radius: 7px; background: #fff; cursor: pointer; }
+      button.accent { background: #1f1f1f; border-color: #1f1f1f; color: #fff; }
+      button.danger { border-color: #e4b4b4; color: #b3261e; }
+      button:disabled { opacity: 0.45; cursor: default; }
+      .status { display: flex; align-items: center; gap: 6px; margin-top: 12px; font-size: 11px; color: #777; }
+      .dot { width: 6px; height: 6px; border-radius: 50%; background: #f59e0b; }
+      .status.ready .dot { background: #16a34a; }
+      .result { margin-top: 8px; font-size: 12px; color: #555; white-space: pre-wrap; }
+    </style>
+  </head>
+  <body>
+    <div class="title">文本工具弹窗</div>
+    <div class="sub">dialog 挂载点 · 由 open_dialog 动作打开 · 可提交人工决策</div>
+    <div class="panel">
+      <div><span class="key">交互 ID：</span><span id="interaction-id">—</span></div>
+      <div><span class="key">运行 ID：</span><span id="run-id">—</span></div>
+      <div><span class="key">事件数：</span><span id="event-count">0</span></div>
+    </div>
+    <div class="actions">
+      <button id="approve" class="accent" disabled>批准</button>
+      <button id="reject" class="danger" disabled>驳回</button>
+    </div>
+    <div class="status" id="status"><span class="dot"></span><span id="status-text">等待宿主握手…</span></div>
+    <div class="result" id="result"></div>
+    <script>
+      ;(() => {
+        const PROTOCOL = 'kemo.contracts/ui-bridge/v1'
+        const interactionEl = document.getElementById('interaction-id')
+        const runEl = document.getElementById('run-id')
+        const countEl = document.getElementById('event-count')
+        const status = document.getElementById('status')
+        const statusText = document.getElementById('status-text')
+        const resultEl = document.getElementById('result')
+        const buttons = {
+          approve: document.getElementById('approve'),
+          reject: document.getElementById('reject'),
+        }
+        let connected = false
+        let interactionId = ''
+        let runId = ''
+        let eventCount = 0
+
+        const setStatus = (ready, text) => {
+          status.classList.toggle('ready', ready)
+          status.classList.toggle('connected', ready)
+          statusText.textContent = text
+        }
+        const setButtons = (enabled) => {
+          for (const button of Object.values(buttons)) button.disabled = !enabled || !interactionId
+        }
+        const post = (message) => {
+          if (window.parent === window) return
+          window.parent.postMessage({ protocol: PROTOCOL, ...message }, '*')
+        }
+        const submit = (approved) => {
+          if (!interactionId) return
+          const decision = { approved }
+          post({ type: 'interaction_decision', interaction_id: interactionId, decision })
+          resultEl.textContent = `已提交决策：${approved ? '批准' : '驳回'}（${interactionId}）`
+        }
+        const handle = (message) => {
+          if (!message || message.protocol !== PROTOCOL) return
+          if (message.type === 'init') {
+            if (connected) return
+            connected = true
+            const context = message.context || {}
+            if (context.node && typeof context.node.node_id === 'string') runEl.textContent = context.node.node_id
+            post({ type: 'ready' })
+            setStatus(true, '已连接宿主')
+            setButtons(true)
+          } else if (message.type === 'state') {
+            const runtime = message.runtime || {}
+            if (typeof runtime.run_id === 'string') {
+              runId = runtime.run_id
+              runEl.textContent = runId
+            }
+            if (typeof runtime.event_count === 'number') {
+              eventCount = runtime.event_count
+              countEl.textContent = String(eventCount)
+            }
+          } else if (message.type === 'event') {
+            const events = Array.isArray(message.events) ? message.events : []
+            eventCount += events.length
+            countEl.textContent = String(eventCount)
+            for (const event of events) {
+              if (event && typeof event.run_id === 'string') {
+                runId = event.run_id
+                runEl.textContent = runId
+              }
+              if (event && event.type === 'node.interaction_requested' && event.payload && event.payload.interaction_id) {
+                interactionId = String(event.payload.interaction_id)
+                interactionEl.textContent = interactionId
+              }
+            }
+            setButtons(true)
+          } else if (message.type === 'notify') {
+            resultEl.textContent = String(message.message ?? '')
+          } else if (message.type === 'action_result') {
+            resultEl.textContent = message.ok ? `动作完成：${message.action}` : `动作被拒绝：${message.action} · ${message.error}`
+          } else if (message.type === 'dispose') {
+            connected = false
+            setButtons(false)
+            setStatus(false, '已断开')
+          }
+        }
+        window.addEventListener('message', (event) => handle(event.data))
+        buttons.approve.addEventListener('click', () => submit(true))
+        buttons.reject.addEventListener('click', () => submit(false))
+        const timer = setInterval(() => {
+          if (connected) {
+            clearInterval(timer)
+            return
+          }
+          post({ type: 'ready' })
+        }, 600)
+        const ro = new ResizeObserver(() => post({ type: 'resize', height: document.body.scrollHeight }))
+        ro.observe(document.body)
+      })()
+    </script>
+  </body>
+</html>

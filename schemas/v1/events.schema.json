@@ -1,0 +1,424 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kemo-flow.dev/schemas/v1/events.schema.json",
+  "title": "KEMO-FLOW-HEAVY runtime event protocol (v1)",
+  "description": "运行事件的持久化与流式协议。每个 run 内 seq 单调递增且不可回退；事件追加写入 SQLite，可 since_seq 回放。前端、CLI、外部订阅者消费同一份事件流，不得各自推断状态。",
+  "$defs": {
+    "ProtocolVersion": { "const": "kemo.contracts/events/v1" },
+    "RunState": {
+      "type": "string",
+      "enum": ["created", "running", "waiting_interaction", "paused", "succeeded", "failed", "cancelling", "cancelled", "interrupted"]
+    },
+    "NodeState": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "ready",
+        "queued",
+        "running",
+        "waiting_interaction",
+        "suspended",
+        "retrying",
+        "succeeded",
+        "failed",
+        "skipped",
+        "cancelling",
+        "cancelled",
+        "interrupted"
+      ]
+    },
+    "EventType": {
+      "type": "string",
+      "enum": [
+        "run.created",
+        "run.state_changed",
+        "run.waiting_interaction",
+        "run.resumed",
+        "run.finished",
+        "node.state_changed",
+        "node.started",
+        "node.progress",
+        "node.log",
+        "node.artifact",
+        "node.interaction_requested",
+        "node.interaction_resolved",
+        "node.succeeded",
+        "node.failed",
+        "node.skipped",
+        "node.retry_scheduled",
+        "node.cache_hit",
+        "checkpoint.created",
+        "budget.exceeded",
+        "loop.iteration",
+        "control.signal",
+        "warning"
+      ]
+    },
+    "ErrorInfo": {
+      "type": "object",
+      "required": ["code", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string", "maxLength": 120 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "retryable": { "type": "boolean" },
+        "details": { "type": "object" }
+      }
+    },
+    "EnvelopeBase": {
+      "type": "object",
+      "required": ["protocol", "run_id", "seq", "event_id", "ts", "type", "payload"],
+      "additionalProperties": false,
+      "properties": {
+        "protocol": { "const": "kemo.contracts/events/v1" },
+        "run_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "seq": { "type": "integer", "minimum": 1 },
+        "event_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "ts": { "type": "string", "format": "date-time" },
+        "node_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "execution_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "type": { "$ref": "#/$defs/EventType" },
+        "payload": { "type": "object" }
+      }
+    },
+    "EmptyPayload": { "type": "object", "maxProperties": 0 },
+    "RunEvent": {
+      "allOf": [
+        { "$ref": "#/$defs/EnvelopeBase" },
+        {
+          "oneOf": [
+            {
+              "properties": {
+                "type": { "const": "run.created" },
+                "payload": {
+                  "type": "object",
+                  "required": ["workflow_id", "revision"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "workflow_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+                    "revision": { "type": "integer", "minimum": 1 },
+                    "definition_hash": { "type": "string", "maxLength": 128 }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "run.state_changed" },
+                "payload": {
+                  "type": "object",
+                  "required": ["from", "to"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "from": { "$ref": "#/$defs/RunState" },
+                    "to": { "$ref": "#/$defs/RunState" },
+                    "reason": { "type": "string", "maxLength": 500 }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "run.waiting_interaction" },
+                "payload": {
+                  "type": "object",
+                  "required": ["interaction_id"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "interaction_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+                    "node_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "run.resumed" },
+                "payload": { "$ref": "#/$defs/EmptyPayload" }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "run.finished" },
+                "payload": {
+                  "type": "object",
+                  "required": ["state", "duration_ms"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "state": { "$ref": "#/$defs/RunState" },
+                    "duration_ms": { "type": "integer", "minimum": 0 },
+                    "error": { "$ref": "#/$defs/ErrorInfo" }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "checkpoint.created" },
+                "payload": {
+                  "type": "object",
+                  "required": ["checkpoint_id", "scope"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "checkpoint_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+                    "scope": { "type": "string", "enum": ["run", "node"] },
+                    "node_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "loop.iteration" },
+                "payload": {
+                  "type": "object",
+                  "required": ["edge_id", "iteration", "max_iterations", "scope"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "edge_id": { "type": "string", "minLength": 1, "maxLength": 120 },
+                    "iteration": { "type": "integer", "minimum": 1 },
+                    "max_iterations": { "type": "integer", "minimum": 1 },
+                    "scope": {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": { "$ref": "./common.schema.json#/$defs/OpaqueId" }
+                    },
+                    "from_node_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+                    "to_node_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "budget.exceeded" },
+                "payload": {
+                  "type": "object",
+                  "required": ["kind", "limit", "used"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": { "type": "string", "enum": ["time", "steps", "cost", "tokens", "artifacts", "loops"] },
+                    "limit": { "type": "number", "minimum": 0 },
+                    "used": { "type": "number", "minimum": 0 }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "control.signal" },
+                "payload": {
+                  "type": "object",
+                  "required": ["signal"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "signal": { "$ref": "./data.schema.json#/$defs/ControlSignal" },
+                    "from_node_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+                    "to_node_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+                    "route": { "type": "string", "maxLength": 64 }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "warning" },
+                "payload": {
+                  "type": "object",
+                  "required": ["code", "message"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": { "type": "string", "maxLength": 120 },
+                    "message": { "type": "string", "minLength": 1, "maxLength": 2000 }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "NodeEvent": {
+      "allOf": [
+        { "$ref": "#/$defs/EnvelopeBase" },
+        {
+          "required": ["node_id"],
+          "oneOf": [
+            {
+              "properties": {
+                "type": { "const": "node.state_changed" },
+                "payload": {
+                  "type": "object",
+                  "required": ["from", "to"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "from": { "$ref": "#/$defs/NodeState" },
+                    "to": { "$ref": "#/$defs/NodeState" },
+                    "reason": { "type": "string", "maxLength": 500 }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "node.started" },
+                "payload": {
+                  "type": "object",
+                  "required": ["attempt"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "attempt": { "type": "integer", "minimum": 1 },
+                    "execution_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "node.progress" },
+                "payload": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "percent": { "type": "number", "minimum": 0, "maximum": 100 },
+                    "message": { "type": "string", "maxLength": 500 }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "node.log" },
+                "payload": {
+                  "type": "object",
+                  "required": ["level", "message"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "level": { "type": "string", "enum": ["debug", "info", "warn", "error"] },
+                    "message": { "type": "string", "maxLength": 8000 },
+                    "channel": { "type": "string", "maxLength": 60 },
+                    "data": { "type": "object" }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "node.artifact" },
+                "payload": {
+                  "type": "object",
+                  "required": ["artifact_id"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "artifact_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+                    "port_id": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$" },
+                    "asset_id": { "type": "string", "maxLength": 140 },
+                    "mime_type": { "type": "string", "maxLength": 120 },
+                    "size_bytes": { "type": "integer", "minimum": 0 },
+                    "file_name": { "type": "string", "maxLength": 255 }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "node.interaction_requested" },
+                "payload": {
+                  "type": "object",
+                  "required": ["interaction_id"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "interaction_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+                    "title": { "type": "string", "maxLength": 200 },
+                    "schema": { "$ref": "./ui.schema.json#/$defs/InteractionSchema" },
+                    "timeout_seconds": { "type": "integer", "minimum": 1 },
+                    "default_decision": { "type": "object" }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "node.interaction_resolved" },
+                "payload": {
+                  "type": "object",
+                  "required": ["interaction_id", "decision"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "interaction_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+                    "decision": { "type": "object" }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "node.succeeded" },
+                "payload": {
+                  "type": "object",
+                  "required": ["duration_ms"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "duration_ms": { "type": "integer", "minimum": 0 }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "node.failed" },
+                "payload": {
+                  "type": "object",
+                  "required": ["error"],
+                  "additionalProperties": false,
+                  "properties": { "error": { "$ref": "#/$defs/ErrorInfo" } }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "node.skipped" },
+                "payload": {
+                  "type": "object",
+                  "required": ["reason"],
+                  "additionalProperties": false,
+                  "properties": { "reason": { "type": "string", "maxLength": 500 } }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "node.retry_scheduled" },
+                "payload": {
+                  "type": "object",
+                  "required": ["attempt", "delay_ms"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "attempt": { "type": "integer", "minimum": 2 },
+                    "delay_ms": { "type": "integer", "minimum": 0 },
+                    "error": { "$ref": "#/$defs/ErrorInfo" }
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "type": { "const": "node.cache_hit" },
+                "payload": {
+                  "type": "object",
+                  "required": ["cache_key"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "cache_key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "module_ref": { "type": "string", "maxLength": 300 }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "RuntimeEvent": { "oneOf": [{ "$ref": "#/$defs/RunEvent" }, { "$ref": "#/$defs/NodeEvent" }] }
+  }
+}

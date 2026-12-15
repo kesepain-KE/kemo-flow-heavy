@@ -1,0 +1,195 @@
+{
+  "schema_version": 1,
+  "id": "kemo.builtin.remote-compute",
+  "version": "0.1.0",
+  "display": {
+    "name": "远程计算（内置）",
+    "description": "演示注册包：通过 http transport 执行器把节点执行派发到远程执行服务（远程 API、远程 GPU、容器等环境），不修改核心框架即可获得远程执行能力。",
+    "icon": "cloud",
+    "category": "builtin",
+    "tags": [
+      "demo",
+      "remote",
+      "http",
+      "builtin"
+    ]
+  },
+  "compat": {
+    "kemo": ">=0.1.0 <1.0.0"
+  },
+  "permissions": [
+    "workspace.read",
+    "workspace.write",
+    "network"
+  ],
+  "resources": {
+    "cpu_millicores": 200,
+    "memory_mb": 64,
+    "network": true
+  },
+  "contributions": [
+    {
+      "kind": "executor",
+      "id": "remote-executor",
+      "display": {
+        "name": "远程执行器（HTTP）"
+      },
+      "languages": [
+        "http"
+      ],
+      "transport": "http",
+      "entry": "http://127.0.0.1:8099/kemo/executor/execute",
+      "protocol": "kemo.contracts/executor/v1",
+      "capabilities": {
+        "streaming": true,
+        "cancel": false,
+        "interaction": false,
+        "artifacts": false,
+        "resume": false,
+        "resident": false
+      }
+    },
+    {
+      "kind": "module",
+      "id": "remote_transform",
+      "display": {
+        "name": "远程变换",
+        "description": "在远程执行服务上对文本做变换：大写、反转或统计长度。"
+      },
+      "module_type": "script",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "输入文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "text",
+              "label": "远程结果",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.remote-compute/remote-executor",
+        "entry": "tasks/transform",
+        "timeout_seconds": 10
+      },
+      "limits": {
+        "max_output_bytes": 1048576
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "远程操作",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "operation": {
+                "type": "string",
+                "title": "远程操作",
+                "enum": [
+                  "uppercase",
+                  "reverse",
+                  "length"
+                ],
+                "default": "uppercase",
+                "x-ui-widget": "select"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "remote_fail",
+      "display": {
+        "name": "远程失败演示",
+        "description": "远程执行服务返回失败，用于验证错误经 HTTP 传输正确回传。"
+      },
+      "module_type": "script",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "输入文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "text",
+              "label": "结果",
+              "data_type": "string",
+              "dimension": "single"
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.remote-compute/remote-executor",
+        "entry": "tasks/fail",
+        "timeout_seconds": 10
+      },
+      "limits": {
+        "max_output_bytes": 1048576
+      }
+    },
+    {
+      "kind": "module",
+      "id": "remote_slow",
+      "display": {
+        "name": "远程慢任务",
+        "description": "远程服务延迟返回，用于验证 http 传输的超时控制。"
+      },
+      "module_type": "script",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "输入文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "text",
+              "label": "结果",
+              "data_type": "string",
+              "dimension": "single"
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.remote-compute/remote-executor",
+        "entry": "tasks/slow",
+        "timeout_seconds": 1
+      },
+      "limits": {
+        "max_output_bytes": 1048576
+      }
+    }
+  ]
+}

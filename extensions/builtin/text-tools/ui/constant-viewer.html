@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>文本工具运行视图</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --ink: #171717;
+        --muted: #747474;
+        --line: #e0e0e0;
+        --accent: #2563eb;
+        --ok: #15803d;
+        --err: #b3261e;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 2px;
+        font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+        font-size: 12px;
+        color: var(--ink);
+        background: transparent;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: 88px 1fr;
+        gap: 4px 8px;
+        margin-bottom: 8px;
+      }
+      .key {
+        color: var(--muted);
+        font-size: 10px;
+        text-align: right;
+      }
+      .value {
+        font-family: "Cascadia Mono", Consolas, monospace;
+        font-size: 10.5px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .events {
+        margin: 6px 0;
+        padding: 6px 8px;
+        border: 1px dashed var(--line);
+        border-radius: 5px;
+        min-height: 54px;
+        font-family: "Cascadia Mono", Consolas, monospace;
+        font-size: 9.5px;
+        line-height: 1.55;
+        color: var(--muted);
+        white-space: pre-wrap;
+      }
+      .actions {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        margin-top: 6px;
+      }
+      button {
+        border: 1px solid var(--line);
+        border-radius: 5px;
+        padding: 3px 9px;
+        background: #fff;
+        color: var(--ink);
+        font-size: 10.5px;
+        cursor: pointer;
+      }
+      button.primary {
+        border-color: #1d4ed8;
+        background: #eff5ff;
+        color: #1d4ed8;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      .status {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        margin-top: 6px;
+        font-size: 9.5px;
+        color: var(--muted);
+      }
+      .dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: #c9c9c9;
+      }
+      .status.connected .dot {
+        background: var(--accent);
+      }
+      .result.ok {
+        color: var(--ok);
+      }
+      .result.err {
+        color: var(--err);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="grid">
+      <span class="key">文本</span><span class="value" id="text">—</span>
+      <span class="key">运行状态</span><span class="value" id="run-state">—</span>
+      <span class="key">事件</span><span class="value" id="event-count">0</span>
+    </div>
+    <div class="events" id="events">等待运行事件…</div>
+    <div class="actions">
+      <button id="run" class="primary" disabled>请求运行</button>
+      <button id="validate" disabled>校验工作流</button>
+      <button id="dialog" disabled>打开弹窗</button>
+      <button id="unknown" disabled>请求未知动作</button>
+    </div>
+    <div class="status" id="status"><span class="dot"></span><span id="status-text">等待宿主握手…</span></div>
+    <div class="result" id="result"></div>
+    <script>
+      ;(() => {
+        const PROTOCOL = 'kemo.contracts/ui-bridge/v1'
+        const text = document.getElementById('text')
+        const runStateEl = document.getElementById('run-state')
+        const countEl = document.getElementById('event-count')
+        const eventsEl = document.getElementById('events')
+        const resultEl = document.getElementById('result')
+        const status = document.getElementById('status')
+        const statusText = document.getElementById('status-text')
+        const buttons = {
+          run: document.getElementById('run'),
+          validate: document.getElementById('validate'),
+          dialog: document.getElementById('dialog'),
+          unknown: document.getElementById('unknown'),
+        }
+        let connected = false
+        let config = {}
+        let eventCount = 0
+        let pendingSeq = 0
+        const recent = []
+
+        const send = (type, fields) => {
+          window.parent.postMessage({ protocol: PROTOCOL, type, ...(fields || {}) }, '*')
+        }
+        const resize = () => {
+          send('resize', { height: document.body.scrollHeight + 8 })
+        }
+        const paint = () => {
+          text.textContent = typeof config.value === 'string' && config.value ? config.value : '（空）'
+          text.title = typeof config.value === 'string' ? config.value : ''
+          countEl.textContent = String(eventCount)
+          eventsEl.textContent = recent.length === 0 ? '等待运行事件…' : recent.join('\n')
+        }
+        const setConnected = () => {
+          connected = true
+          status.classList.add('connected')
+          statusText.textContent = '扩展面板已连接（订阅运行事件 + 受控动作）'
+          for (const button of Object.values(buttons)) button.disabled = false
+          resize()
+        }
+        const requestAction = (action, args) => {
+          pendingSeq += 1
+          send('action', {
+            action,
+            args: args || {},
+            request_id: `req-${pendingSeq}`,
+          })
+          resultEl.className = 'result'
+          resultEl.textContent = `已请求动作 ${action}…`
+        }
+
+        window.addEventListener('message', (event) => {
+          const data = event.data
+          if (!data || data.protocol !== PROTOCOL) return
+          if (data.type === 'init') {
+            config = (data.context && data.context.config) || {}
+            paint()
+            send('ready', { bridge: PROTOCOL })
+            setConnected()
+          } else if (data.type === 'config_changed') {
+            config = data.config || {}
+            paint()
+          } else if (data.type === 'state') {
+            runStateEl.textContent = (data.runtime && data.runtime.run_state) || 'idle'
+          } else if (data.type === 'event') {
+            for (const runtimeEvent of data.events || []) {
+              eventCount += 1
+              if (eventCount <= 200) {
+                recent.push(`${runtimeEvent.seq ?? '?'} ${runtimeEvent.type ?? ''}`)
+                if (recent.length > 4) recent.shift()
+              }
+            }
+            paint()
+          } else if (data.type === 'action_result') {
+            resultEl.className = `result ${data.ok ? 'ok' : 'err'}`
+            resultEl.textContent = data.ok
+              ? `动作 ${data.action} 已受理`
+              : `动作 ${data.action} 被拒绝：${data.error || '未知原因'}`
+            resize()
+          } else if (data.type === 'dispose') {
+            connected = false
+          }
+        })
+
+        buttons.run.addEventListener('click', () => requestAction('run_workflow'))
+        buttons.validate.addEventListener('click', () => requestAction('validate_workflow'))
+        buttons.dialog.addEventListener('click', () => requestAction('open_dialog', { dialog: '文本工具弹窗' }))
+        buttons.unknown.addEventListener('click', () => requestAction('request_export'))
+        paint()
+      })()
+    </script>
+  </body>
+</html>

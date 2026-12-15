@@ -1,0 +1,19 @@
+[package]
+name = "kemo-runtime"
+version.workspace = true
+edition.workspace = true
+description = "KEMO-FLOW-HEAVY core runtime: registry, workflow validation, scheduler, persistence, CAS, executor protocol"
+
+[dependencies]
+kemo-contracts = { path = "../contracts" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+rusqlite = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+futures-util = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+jsonschema = { version = "0.33", default-features = false }

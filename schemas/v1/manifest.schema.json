@@ -1,0 +1,410 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kemo-flow.dev/schemas/v1/manifest.schema.json",
+  "title": "KEMO-FLOW-HEAVY package manifest (v1)",
+  "description": "注册包清单：一个扩展目录 = 一个包；包通过 contributions 声明全部可注册能力。注册机只信任本清单与包内相对入口。",
+  "type": "object",
+  "required": ["schema_version", "id", "version", "display", "contributions"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": 1 },
+    "id": { "$ref": "./common.schema.json#/$defs/PackageId" },
+    "version": { "$ref": "./common.schema.json#/$defs/SemVer" },
+    "display": { "$ref": "./common.schema.json#/$defs/Display" },
+    "compat": {
+      "type": "object",
+      "required": ["kemo"],
+      "additionalProperties": false,
+      "properties": {
+        "kemo": { "$ref": "./common.schema.json#/$defs/VersionRange" }
+      }
+    },
+    "dependencies": {
+      "type": "array",
+      "items": { "$ref": "./common.schema.json#/$defs/Dependency" },
+      "uniqueItems": true
+    },
+    "permissions": {
+      "type": "array",
+      "items": { "$ref": "./common.schema.json#/$defs/Permission" },
+      "uniqueItems": true
+    },
+    "resources": { "$ref": "./common.schema.json#/$defs/ResourceEnvelope" },
+    "contributions": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/Contribution" }
+    },
+    "metadata": { "type": "object" }
+  },
+  "$defs": {
+    "ModuleType": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{1,63}$",
+      "description": "模块类型。内置类型：input / agent / script / prompt / api_config / custom_config / output / decision / subworkflow；注册包可引入新的业务类型，未知类型由宿主降级为通用模块（端口与配置仍按契约渲染），不得导致崩溃。"
+    },
+    "ConfigInput": {
+      "type": "object",
+      "required": ["id", "module_type"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "module_type": { "type": "string", "enum": ["prompt", "api_config", "custom_config"] },
+        "required": { "type": "boolean", "default": false },
+        "multiple": { "type": "boolean", "default": false }
+      }
+    },
+    "ControlContract": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "accepts": {
+          "type": "array",
+          "items": { "$ref": "./data.schema.json#/$defs/ControlSignal" },
+          "uniqueItems": true
+        },
+        "emits": {
+          "type": "array",
+          "items": { "$ref": "./data.schema.json#/$defs/ControlSignal" },
+          "uniqueItems": true
+        }
+      }
+    },
+    "ModuleContract": {
+      "type": "object",
+      "required": ["ports"],
+      "additionalProperties": false,
+      "properties": {
+        "ports": {
+          "type": "object",
+          "required": ["inputs", "outputs"],
+          "additionalProperties": false,
+          "properties": {
+            "inputs": { "type": "array", "items": { "$ref": "./data.schema.json#/$defs/Port" }, "maxItems": 64 },
+            "outputs": { "type": "array", "items": { "$ref": "./data.schema.json#/$defs/Port" }, "maxItems": 64 }
+          }
+        },
+        "config_inputs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ConfigInput" },
+          "maxItems": 8
+        },
+        "control": { "$ref": "#/$defs/ControlContract" },
+        "interaction": {
+          "$ref": "./common.schema.json#/$defs/JsonSchemaDocument",
+          "description": "决策/交互模块的 InteractionSchema；无交互契约的模块省略。"
+        }
+      }
+    },
+    "Implementation": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": { "type": { "const": "declarative" } }
+        },
+        {
+          "type": "object",
+          "required": ["type", "script"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "script" },
+            "script": { "$ref": "./common.schema.json#/$defs/QualifiedRef" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "runtime"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "agent_runtime" },
+            "runtime": { "$ref": "./common.schema.json#/$defs/QualifiedRef" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "executor", "entry"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "executor" },
+            "executor": { "$ref": "./common.schema.json#/$defs/QualifiedRef" },
+            "entry": { "type": "string", "maxLength": 300 },
+            "args": { "type": "array", "items": { "type": "string" }, "maxItems": 32 },
+            "env": { "type": "object", "additionalProperties": { "type": "string" } },
+            "timeout_seconds": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "workflow", "version"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "subworkflow" },
+            "workflow": { "type": "string", "maxLength": 300 },
+            "version": { "$ref": "./common.schema.json#/$defs/SemVer" },
+            "max_depth": { "type": "integer", "minimum": 1, "maximum": 8 },
+            "max_nodes": { "type": "integer", "minimum": 1 }
+          }
+        }
+      ]
+    },
+    "Limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "timeout_seconds": { "type": "integer", "minimum": 1 },
+        "max_input_bytes": { "type": "integer", "minimum": 0 },
+        "max_output_bytes": { "type": "integer", "minimum": 0 },
+        "max_artifacts": { "type": "integer", "minimum": 0 },
+        "max_retries": { "type": "integer", "minimum": 0, "maximum": 10 },
+        "max_concurrency": { "type": "integer", "minimum": 1, "maximum": 32 }
+      }
+    },
+    "CapabilityStatus": {
+      "type": "string",
+      "enum": ["supported", "unsupported", "unknown"]
+    },
+    "Contribution": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "id", "module_type", "contract"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "module" },
+            "id": { "$ref": "./common.schema.json#/$defs/ContributionId" },
+            "display": { "$ref": "./common.schema.json#/$defs/Display" },
+            "module_type": { "$ref": "#/$defs/ModuleType" },
+            "contract": { "$ref": "#/$defs/ModuleContract" },
+            "implementation": { "$ref": "#/$defs/Implementation" },
+            "limits": { "$ref": "#/$defs/Limits" },
+            "ui": { "type": "array", "items": { "$ref": "./ui.schema.json#/$defs/UiMount" }, "maxItems": 16 },
+            "cacheable": { "type": "boolean", "default": false }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "id", "languages", "transport", "protocol"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "executor" },
+            "id": { "$ref": "./common.schema.json#/$defs/ContributionId" },
+            "display": { "$ref": "./common.schema.json#/$defs/Display" },
+            "languages": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "enum": ["typescript", "javascript", "python", "shell", "powershell", "executable", "http", "container", "wasm"]
+              }
+            },
+            "transport": { "type": "string", "enum": ["process", "http", "builtin"] },
+            "entry": { "type": "string", "maxLength": 300 },
+            "protocol": { "const": "kemo.contracts/executor/v1" },
+            "capabilities": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "streaming": { "type": "boolean" },
+                "cancel": { "type": "boolean" },
+                "interaction": { "type": "boolean" },
+                "resident": { "type": "boolean", "description": "是否声明可常驻复用（宿主可跨执行/跨运行复用同一进程）。" },
+                "artifacts": { "type": "boolean" },
+                "resume": { "type": "boolean" }
+              }
+            },
+            "config_schema": { "$ref": "./common.schema.json#/$defs/JsonSchemaDocument" }
+          },
+          "if": {
+            "properties": { "transport": { "enum": ["process", "http"] } },
+            "required": ["transport"]
+          },
+          "then": { "required": ["entry"] }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "id", "language", "entry", "executor"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "script" },
+            "id": { "$ref": "./common.schema.json#/$defs/ContributionId" },
+            "display": { "$ref": "./common.schema.json#/$defs/Display" },
+            "language": {
+              "type": "string",
+              "enum": ["typescript", "javascript", "python", "shell", "powershell"]
+            },
+            "entry": { "type": "string", "maxLength": 300 },
+            "executor": { "$ref": "./common.schema.json#/$defs/QualifiedRef" },
+            "args": { "type": "array", "items": { "type": "string" }, "maxItems": 32 },
+            "config_schema": { "$ref": "./common.schema.json#/$defs/JsonSchemaDocument" },
+            "ui": { "type": "array", "items": { "$ref": "./ui.schema.json#/$defs/UiMount" }, "maxItems": 16 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "id", "execution"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "agent_runtime" },
+            "id": { "$ref": "./common.schema.json#/$defs/ContributionId" },
+            "display": { "$ref": "./common.schema.json#/$defs/Display" },
+            "execution": {
+              "type": "object",
+              "required": ["executor", "entry"],
+              "additionalProperties": false,
+              "properties": {
+                "executor": { "$ref": "./common.schema.json#/$defs/QualifiedRef" },
+                "entry": { "type": "string", "maxLength": 300 },
+                "args": { "type": "array", "items": { "type": "string" }, "maxItems": 32 }
+              }
+            },
+            "capabilities": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "tool_calls": { "type": "boolean" },
+                "structured_output": { "type": "boolean" },
+                "multimodal_input": { "type": "boolean" },
+                "interaction": { "type": "boolean" },
+                "resume": { "type": "boolean" },
+                "cancel": { "type": "boolean" },
+                "max_steps": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "config_schema": { "$ref": "./common.schema.json#/$defs/JsonSchemaDocument" },
+            "ui": { "type": "array", "items": { "$ref": "./ui.schema.json#/$defs/UiMount" }, "maxItems": 16 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "id", "provider", "model"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "model" },
+            "id": { "$ref": "./common.schema.json#/$defs/ContributionId" },
+            "display": { "$ref": "./common.schema.json#/$defs/Display" },
+            "provider": { "type": "string", "minLength": 1, "maxLength": 60 },
+            "model": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "modalities": {
+              "type": "object",
+              "required": ["input", "output"],
+              "additionalProperties": false,
+              "properties": {
+                "input": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "enum": ["text", "image", "video", "audio", "file", "structured"]
+                  }
+                },
+                "output": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "enum": ["text", "image", "video", "audio", "file", "structured"]
+                  }
+                }
+              }
+            },
+            "context_window": { "type": "integer", "minimum": 1 },
+            "max_output_tokens": { "type": "integer", "minimum": 1 },
+            "capabilities": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "structured_output": { "$ref": "#/$defs/CapabilityStatus" },
+                "tool_calling": { "$ref": "#/$defs/CapabilityStatus" },
+                "reasoning": { "$ref": "#/$defs/CapabilityStatus" },
+                "streaming": { "$ref": "#/$defs/CapabilityStatus" }
+              }
+            },
+            "params_schema": { "$ref": "./common.schema.json#/$defs/JsonSchemaDocument" },
+            "secret_refs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["id"],
+                "additionalProperties": false,
+                "properties": {
+                  "id": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" },
+                  "required": { "type": "boolean", "default": true }
+                }
+              },
+              "maxItems": 8
+            },
+            "ui": { "type": "array", "items": { "$ref": "./ui.schema.json#/$defs/UiMount" }, "maxItems": 16 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "id", "protocol", "execution"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "api_adapter" },
+            "id": { "$ref": "./common.schema.json#/$defs/ContributionId" },
+            "display": { "$ref": "./common.schema.json#/$defs/Display" },
+            "protocol": { "type": "string", "minLength": 1, "maxLength": 60 },
+            "execution": {
+              "type": "object",
+              "required": ["executor", "entry"],
+              "additionalProperties": false,
+              "properties": {
+                "executor": { "$ref": "./common.schema.json#/$defs/QualifiedRef" },
+                "entry": { "type": "string", "maxLength": 300 }
+              }
+            },
+            "config_schema": { "$ref": "./common.schema.json#/$defs/JsonSchemaDocument" },
+            "ui": { "type": "array", "items": { "$ref": "./ui.schema.json#/$defs/UiMount" }, "maxItems": 16 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "id", "entry", "mounts", "bridge"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "ui_component" },
+            "id": { "$ref": "./common.schema.json#/$defs/ContributionId" },
+            "display": { "$ref": "./common.schema.json#/$defs/Display" },
+            "entry": { "type": "string", "minLength": 1, "maxLength": 300 },
+            "mounts": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "enum": ["node_body", "inspector", "runtime_view", "console_tab", "global_panel", "page", "dialog"]
+              }
+            },
+            "props_schema": { "$ref": "./common.schema.json#/$defs/JsonSchemaDocument" },
+            "bridge": { "const": "kemo.contracts/ui-bridge/v1" },
+            "capabilities": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "read_config",
+                  "write_config",
+                  "read_ports",
+                  "read_runtime",
+                  "assets_read",
+                  "runtime_subscribe",
+                  "interaction_submit",
+                  "open_dialog",
+                  "run_node"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

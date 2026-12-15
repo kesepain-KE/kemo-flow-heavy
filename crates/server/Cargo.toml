@@ -1,0 +1,20 @@
+[package]
+name = "kemo-server"
+version = "0.1.0"
+edition = "2021"
+description = "KEMO-FLOW-HEAVY HTTP/SSE 宿主进程与前端桥接"
+
+[dependencies]
+kemo-contracts = { path = "../contracts" }
+kemo-runtime = { path = "../runtime" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { version = "0.7", features = ["io"] }
+tower-http = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }
+fs2 = "0.4"

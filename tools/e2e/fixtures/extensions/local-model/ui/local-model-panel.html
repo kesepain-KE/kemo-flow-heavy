@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>本地模型服务 · 扩展面板</title>
+    <style>
+      :root {
+        font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+        color: #1f1f1f;
+        background: #fbfbfb;
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; padding: 18px 20px 24px; min-height: 100vh; }
+      .head { display: flex; align-items: baseline; gap: 10px; }
+      .title { font-size: 15px; font-weight: 600; }
+      .sub { font-size: 11px; color: #777; }
+      .meta { display: flex; flex-wrap: wrap; gap: 14px; margin: 12px 0 8px; font-size: 12px; color: #555; }
+      .meta b { color: #1f1f1f; font-weight: 600; }
+      .block { border: 1px solid #e5e5e5; border-radius: 8px; background: #fff; padding: 10px 12px; margin-top: 10px; font-size: 12px; color: #444; }
+      .block h3 { margin: 0 0 8px; font-size: 12px; font-weight: 600; color: #1f1f1f; }
+      .models { display: flex; flex-wrap: wrap; gap: 6px; }
+      .chip { border: 1px solid #e3e3e3; border-radius: 999px; padding: 3px 9px; font-size: 11px; color: #444; background: #fff; }
+      .grid { display: grid; grid-template-columns: 120px 1fr; gap: 6px 10px; align-items: center; }
+      label { font-size: 12px; color: #555; }
+      input { font: inherit; font-size: 12px; padding: 5px 8px; border: 1px solid #d9d9d9; border-radius: 6px; width: 100%; }
+      .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+      button { font: inherit; font-size: 12px; padding: 6px 12px; border: 1px solid #d9d9d9; border-radius: 7px; background: #fff; cursor: pointer; }
+      button.primary { background: #1f1f1f; border-color: #1f1f1f; color: #fff; }
+      button:disabled { opacity: 0.45; cursor: default; }
+      .result { margin-top: 10px; font-size: 12px; color: #555; white-space: pre-wrap; word-break: break-word; }
+      .ok { color: #16a34a; }
+      .err { color: #dc2626; }
+      .status { display: flex; align-items: center; gap: 6px; margin-top: 12px; font-size: 11px; color: #777; }
+      .dot { width: 6px; height: 6px; border-radius: 50%; background: #f59e0b; }
+      .status.ready .dot { background: #16a34a; }
+      .log { margin-top: 8px; font-size: 11px; color: #777; white-space: pre-wrap; max-height: 80px; overflow: auto; }
+    </style>
+  </head>
+  <body>
+    <div class="head">
+      <span class="title">本地模型服务</span>
+      <span class="sub">global_panel 挂载点 · 由 kemo.builtin.local-model 注册包提供</span>
+    </div>
+    <div class="meta">
+      <span>已注册模型 <b id="model-count">—</b></span>
+      <span>已注册适配器 <b id="adapter-count">—</b></span>
+      <span>桥协议 <b>kemo.contracts/ui-bridge/v1</b></span>
+    </div>
+
+    <div class="block">
+      <h3>注册包声明的模型（不依赖核心框架）</h3>
+      <div class="models" id="models"><span class="chip">等待宿主握手…</span></div>
+    </div>
+
+    <div class="block">
+      <h3>端点探活（经注册包 API 适配器）</h3>
+      <div class="grid">
+        <label for="base-url">API 地址</label>
+        <input id="base-url" value="http://127.0.0.1:11434/v1" spellcheck="false" />
+        <label for="api-key">API Key</label>
+        <input id="api-key" placeholder="本地服务通常留空" spellcheck="false" />
+        <label for="target-model">模型</label>
+        <input id="target-model" value="kemo-local-echo" spellcheck="false" />
+      </div>
+      <div class="actions">
+        <button id="probe" class="primary" disabled>检测连接</button>
+        <button id="refresh" disabled>刷新注册模型</button>
+      </div>
+      <div class="result" id="probe-result"></div>
+    </div>
+
+    <div class="status" id="status"><span class="dot"></span><span id="status-text">等待宿主握手…</span></div>
+    <div class="log" id="log"></div>
+
+    <script>
+      ;(() => {
+        const PROTOCOL = 'kemo.contracts/ui-bridge/v1'
+        const modelsEl = document.getElementById('models')
+        const modelCountEl = document.getElementById('model-count')
+        const adapterCountEl = document.getElementById('adapter-count')
+        const probeResultEl = document.getElementById('probe-result')
+        const baseUrlEl = document.getElementById('base-url')
+        const apiKeyEl = document.getElementById('api-key')
+        const targetModelEl = document.getElementById('target-model')
+        const probeButton = document.getElementById('probe')
+        const refreshButton = document.getElementById('refresh')
+        const status = document.getElementById('status')
+        const statusText = document.getElementById('status-text')
+        const logEl = document.getElementById('log')
+        let connected = false
+        let pendingRequests = 0
+
+        const setStatus = (ready, text) => {
+          status.classList.toggle('ready', ready)
+          statusText.textContent = text
+        }
+        const setButtons = (enabled) => {
+          probeButton.disabled = !enabled
+          refreshButton.disabled = !enabled
+        }
+        const post = (message) => {
+          if (window.parent === window) return
+          window.parent.postMessage({ protocol: PROTOCOL, ...message }, '*')
+        }
+        const requestId = () => `lm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`
+        const request = (action, args) => {
+          const id = requestId()
+          pendingRequests += 1
+          setButtons(false)
+          probeResultEl.className = 'result'
+          probeResultEl.textContent = `${action} 请求中…`
+          post({ type: 'action', action, args: args || {}, request_id: id })
+          return id
+        }
+        const renderCatalog = (catalog) => {
+          const models = (catalog && Array.isArray(catalog.models) ? catalog.models : [])
+          const adapters = (catalog && Array.isArray(catalog.api_adapters) ? catalog.api_adapters : [])
+          modelCountEl.textContent = String(models.length)
+          adapterCountEl.textContent = String(adapters.length)
+          modelsEl.textContent = ''
+          if (models.length === 0) {
+            const chip = document.createElement('span')
+            chip.className = 'chip'
+            chip.textContent = '无已注册模型'
+            modelsEl.appendChild(chip)
+          }
+          for (const model of models) {
+            const chip = document.createElement('span')
+            chip.className = 'chip'
+            chip.textContent = `${model.model} · ${model.provider} · ${model.package}`
+            chip.title = model.display && model.display.name ? model.display.name : model.ref
+            modelsEl.appendChild(chip)
+          }
+          if (adapters.length > 0) {
+            const chip = document.createElement('span')
+            chip.className = 'chip'
+            chip.textContent = `adapter: ${adapters.map((adapter) => adapter.ref ?? adapter.package).join(', ')}`
+            modelsEl.appendChild(chip)
+          }
+          log(`注册模型 ${models.length} 个，API 适配器 ${adapters.length} 个`)
+        }
+        const log = (text) => {
+          logEl.textContent = `${logEl.textContent ? `${logEl.textContent}\n` : ''}${text}`
+        }
+        const finish = () => {
+          pendingRequests = Math.max(0, pendingRequests - 1)
+          if (pendingRequests === 0 && connected) setButtons(true)
+        }
+        const handle = (message) => {
+          if (!message || message.protocol !== PROTOCOL) return
+          if (message.type === 'init') {
+            if (connected) return
+            connected = true
+            post({ type: 'ready' })
+            setStatus(true, '已连接宿主')
+            setButtons(true)
+            const config = message.context && message.context.config
+            if (config && typeof config.base_url === 'string') baseUrlEl.value = config.base_url
+            void loadCatalog()
+          } else if (message.type === 'dispose') {
+            connected = false
+            setButtons(false)
+            setStatus(false, '已断开')
+          } else if (message.type === 'action_result') {
+            finish()
+            const ok = message.ok === true
+            if (message.action === 'list_models') {
+              if (ok) {
+                renderCatalog(message.result)
+                probeResultEl.className = 'result'
+                probeResultEl.textContent = '注册模型列表已刷新'
+              } else {
+                probeResultEl.className = 'result err'
+                probeResultEl.textContent = `刷新失败：${message.error || '未知错误'}`
+              }
+            } else if (message.action === 'probe_model') {
+              if (!ok) {
+                probeResultEl.className = 'result err'
+                probeResultEl.textContent = `探活失败：${message.error || '未知错误'}`
+                return
+              }
+              const payload = message.result && message.result.result ? message.result.result : {}
+              const reachable = payload.reachable !== false
+              const endpointModels = Array.isArray(payload.models) ? payload.models : []
+              probeResultEl.className = `result ${reachable ? 'ok' : 'err'}`
+              if (reachable) {
+                const latency = typeof payload.latency_ms === 'number' ? `，耗时 ${payload.latency_ms}ms` : ''
+                probeResultEl.textContent = `端点可达${latency}；服务端模型：${endpointModels.length ? endpointModels.join(', ') : '（空）'}`
+              } else {
+                probeResultEl.textContent = `端点不可达：${payload.error || '连接失败'}`
+              }
+              log(`probe ${reachable ? 'reachable' : 'unreachable'} ${baseUrlEl.value}`)
+            }
+          }
+        }
+        const loadCatalog = async () => {
+          request('list_models', {})
+        }
+        window.addEventListener('message', (event) => handle(event.data))
+        refreshButton.addEventListener('click', () => loadCatalog())
+        probeButton.addEventListener('click', () =>
+          request('probe_model', {
+            // 多个注册包都可能贡献 API 适配器：面板显式声明本包适配器，避免默认选中其他包。
+            adapter: 'kemo.builtin.local-model/openai-compatible',
+            base_url: baseUrlEl.value,
+            api_key: apiKeyEl.value,
+            model: targetModelEl.value,
+          }),
+        )
+        const timer = setInterval(() => {
+          if (connected) {
+            clearInterval(timer)
+            return
+          }
+          post({ type: 'ready' })
+        }, 600)
+        const ro = new ResizeObserver(() => post({ type: 'resize', height: document.body.scrollHeight }))
+        ro.observe(document.body)
+      })()
+    </script>
+  </body>
+</html>

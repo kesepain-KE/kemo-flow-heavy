@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>资产上传扩展面板</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --ink: #171717;
+        --muted: #747474;
+        --line: #e0e0e0;
+        --accent: #2563eb;
+        --err: #b3261e;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 2px;
+        font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+        font-size: 12px;
+        color: var(--ink);
+        background: transparent;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      button {
+        appearance: none;
+        border: 1px solid var(--line);
+        background: #fff;
+        color: var(--ink);
+        border-radius: 5px;
+        padding: 5px 10px;
+        font-size: 11px;
+        cursor: pointer;
+      }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      .asset {
+        margin-top: 8px;
+        padding: 8px 9px;
+        border: 1px dashed var(--line);
+        border-radius: 6px;
+        font-size: 10.5px;
+        line-height: 1.55;
+        color: var(--muted);
+        word-break: break-all;
+      }
+      .asset strong {
+        color: var(--ink);
+      }
+      .asset a {
+        color: var(--accent);
+      }
+      .empty {
+        margin-top: 8px;
+        padding: 8px 9px;
+        border: 1px dashed var(--line);
+        border-radius: 6px;
+        font-size: 10.5px;
+        color: var(--muted);
+      }
+      .status {
+        margin-top: 6px;
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 9.5px;
+        color: var(--muted);
+      }
+      .dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: #c9c9c9;
+      }
+      .status.connected .dot {
+        background: var(--accent);
+      }
+      .status.error {
+        color: var(--err);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="row">
+      <button id="upload" class="primary" disabled>上传文件到资产库</button>
+      <span id="hint" style="font-size: 10px; color: var(--muted)"></span>
+    </div>
+    <div id="asset" class="empty">尚未绑定资产：上传后会写入节点配置并立即预览。</div>
+    <div class="status" id="status"><span class="dot"></span><span id="status-text">等待宿主握手…</span></div>
+    <script>
+      ;(() => {
+        const PROTOCOL = 'kemo.contracts/ui-bridge/v1'
+        const uploadButton = document.getElementById('upload')
+        const assetBox = document.getElementById('asset')
+        const status = document.getElementById('status')
+        const statusText = document.getElementById('status-text')
+        let connected = false
+        let requestSeq = 0
+        let config = {}
+
+        const send = (type, fields) => {
+          window.parent.postMessage({ protocol: PROTOCOL, type, ...(fields || {}) }, '*')
+        }
+        const resize = () => {
+          send('resize', { height: document.body.scrollHeight + 8 })
+        }
+        const setStatus = (text, kind) => {
+          status.classList.toggle('connected', kind === 'ok' && connected)
+          status.classList.toggle('error', kind === 'error')
+          statusText.textContent = text
+        }
+        const escapeHtml = (value) =>
+          String(value)
+            .replaceAll('&', '&amp;')
+            .replaceAll('<', '&lt;')
+            .replaceAll('>', '&gt;')
+            .replaceAll('"', '&quot;')
+
+        const render = () => {
+          const assetId = typeof config.asset_id === 'string' ? config.asset_id : ''
+          if (!assetId) {
+            assetBox.className = 'empty'
+            assetBox.textContent = '尚未绑定资产：上传后会写入节点配置并立即预览。'
+            resize()
+            return
+          }
+          const name = typeof config.file_name === 'string' && config.file_name ? config.file_name : assetId
+          const mime = typeof config.mime_type === 'string' && config.mime_type ? config.mime_type : 'application/octet-stream'
+          const size = typeof config.size_bytes === 'number' ? `${config.size_bytes} B` : '大小未知'
+          const contentUrl = `/api/assets/${encodeURIComponent(assetId)}/content?mime=${encodeURIComponent(mime)}`
+          const isImage = mime.startsWith('image/')
+          const isAudio = mime.startsWith('audio/')
+          const isVideo = mime.startsWith('video/')
+          const media = isImage
+            ? `<img src="${contentUrl}" alt="" style="margin-top:6px;max-width:100%;max-height:160px;border-radius:6px;border:1px solid var(--line)" />`
+            : isAudio
+              ? `<audio src="${contentUrl}" controls style="margin-top:6px;width:100%"></audio>`
+              : isVideo
+                ? `<video src="${contentUrl}" controls style="margin-top:6px;max-width:100%;max-height:180px;border-radius:6px"></video>`
+                : ''
+          assetBox.className = 'asset'
+          assetBox.innerHTML =
+            `<strong>${escapeHtml(name)}</strong><br />${escapeHtml(mime)} · ${escapeHtml(size)}<br />` +
+            `<a href="${contentUrl}" target="_blank" rel="noreferrer">打开资产</a>` +
+            media
+          resize()
+        }
+
+        const ready = () => {
+          connected = true
+          uploadButton.disabled = false
+          setStatus('扩展面板已连接', 'ok')
+          send('ready', { bridge: PROTOCOL })
+          render()
+        }
+
+        window.addEventListener('message', (event) => {
+          const data = event.data
+          if (!data || data.protocol !== PROTOCOL) return
+          if (data.type === 'init') {
+            config = (data.context && data.context.config) || {}
+            ready()
+          } else if (data.type === 'config_changed') {
+            config = data.config || {}
+            render()
+          } else if (data.type === 'action_result') {
+            uploadButton.disabled = false
+            if (data.ok) {
+              setStatus('上传完成，已写入节点配置', 'ok')
+            } else {
+              setStatus(`上传失败：${data.error || '未知错误'}`, 'error')
+            }
+            resize()
+          } else if (data.type === 'dispose') {
+            connected = false
+            uploadButton.disabled = true
+          }
+        })
+
+        uploadButton.addEventListener('click', () => {
+          if (!connected) return
+          requestSeq += 1
+          uploadButton.disabled = true
+          setStatus('等待选择文件…', 'ok')
+          send('action', {
+            action: 'request_asset_upload',
+            args: { accept: 'image/*,audio/*,video/*,application/pdf' },
+            request_id: `upload-${requestSeq}`,
+          })
+        })
+      })()
+    </script>
+  </body>
+</html>

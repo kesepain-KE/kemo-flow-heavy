@@ -1,0 +1,6 @@
+# 本机暂时没有 MSVC C++ 工具集与 Windows SDK，Rust 默认工具链设为 gnu：
+#   rustup default stable-x86_64-pc-windows-gnu
+# 等 VS Build Tools 装好后改回 msvc（Tauri 打包必须 msvc），并把下面的链接器配置删掉。
+[target.x86_64-pc-windows-gnu]
+linker = "D:/rust/mingw64/mingw64/bin/x86_64-w64-mingw32-gcc.exe"
+ar = "D:/rust/mingw64/mingw64/bin/x86_64-w64-mingw32-ar.exe"

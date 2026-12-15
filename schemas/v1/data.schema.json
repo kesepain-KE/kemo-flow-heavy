@@ -1,0 +1,171 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kemo-flow.dev/schemas/v1/data.schema.json",
+  "title": "KEMO-FLOW-HEAVY data & port contract (v1)",
+  "description": "类型系统、端口声明、引用类型与运行时数据封套。静态连线校验与运行时验收的唯一依据。",
+  "$defs": {
+    "PrimitiveType": {
+      "type": "string",
+      "enum": ["string", "integer", "float", "boolean", "null", "object", "array"]
+    },
+    "MediaType": {
+      "type": "string",
+      "enum": ["image", "video", "audio", "file"]
+    },
+    "RefType": {
+      "type": "string",
+      "enum": ["asset_ref", "artifact_ref", "secret_ref", "config_ref"]
+    },
+    "DataType": {
+      "oneOf": [
+        { "$ref": "#/$defs/PrimitiveType" },
+        { "$ref": "#/$defs/MediaType" },
+        { "$ref": "#/$defs/RefType" },
+        { "const": "custom" }
+      ]
+    },
+    "Dimension": {
+      "type": "string",
+      "enum": ["single", "list"],
+      "description": "single=单值；list=数组列表。二者不隐式互转。"
+    },
+    "Port": {
+      "type": "object",
+      "required": ["id", "data_type", "dimension"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$",
+          "description": "端口稳定 ID；显示名修改不得影响 ID。"
+        },
+        "label": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 500 },
+        "data_type": { "$ref": "#/$defs/DataType" },
+        "custom_type": {
+          "$ref": "./common.schema.json#/$defs/QualifiedRef",
+          "description": "data_type=custom 时必填，引用已注册的 data_type 贡献。"
+        },
+        "dimension": { "$ref": "#/$defs/Dimension" },
+        "required": { "type": "boolean", "default": true },
+        "default": {
+          "description": "可选默认值。文本/数值直接给出；媒体与引用类型必须给引用对象。",
+          "type": ["string", "number", "integer", "boolean", "null", "object", "array"]
+        },
+        "constraints": { "$ref": "#/$defs/PortConstraints" }
+      },
+      "if": {
+        "properties": { "data_type": { "const": "custom" } },
+        "required": ["data_type"]
+      },
+      "then": { "required": ["custom_type"] }
+    },
+    "PortConstraints": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mime_types": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 120 },
+          "uniqueItems": true
+        },
+        "file_extensions": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^\\.[A-Za-z0-9]+$" },
+          "uniqueItems": true
+        },
+        "json_schema": { "$ref": "./common.schema.json#/$defs/JsonSchemaDocument" },
+        "enum": { "type": "array", "items": true, "minItems": 1 },
+        "min_length": { "type": "integer", "minimum": 0 },
+        "max_length": { "type": "integer", "minimum": 0 },
+        "minimum": { "type": "number" },
+        "maximum": { "type": "number" }
+      }
+    },
+    "AssetRef": {
+      "type": "object",
+      "required": ["asset_id"],
+      "additionalProperties": false,
+      "properties": {
+        "asset_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+:[A-Za-z0-9._-]{1,127}$",
+          "description": "内容寻址 ID，例如 sha256:9f2c...。"
+        },
+        "mime_type": { "type": "string", "maxLength": 120 },
+        "size_bytes": { "type": "integer", "minimum": 0 },
+        "file_name": { "type": "string", "maxLength": 255 },
+        "metadata": { "type": "object" }
+      }
+    },
+    "ArtifactRef": {
+      "type": "object",
+      "required": ["run_id", "node_id", "port_id", "artifact_id"],
+      "additionalProperties": false,
+      "properties": {
+        "run_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "node_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "port_id": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$" },
+        "artifact_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "mime_type": { "type": "string", "maxLength": 120 },
+        "size_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SecretRef": {
+      "type": "object",
+      "required": ["secret_id"],
+      "additionalProperties": false,
+      "properties": {
+        "secret_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "provider": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "可选密钥提供方标识（本地密钥库、环境变量代理等）；明文永不出现在此对象中。"
+        }
+      }
+    },
+    "ConfigRef": {
+      "type": "object",
+      "required": ["config_id"],
+      "additionalProperties": false,
+      "properties": {
+        "config_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+        "revision": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "可选配置快照版本；运行时锁定后再加锁，避免漂移。"
+        }
+      }
+    },
+    "DataValue": {
+      "type": "object",
+      "required": ["data_type", "dimension"],
+      "additionalProperties": false,
+      "properties": {
+        "data_type": { "$ref": "#/$defs/DataType" },
+        "custom_type": { "$ref": "./common.schema.json#/$defs/QualifiedRef" },
+        "dimension": { "$ref": "#/$defs/Dimension" },
+        "value": {
+          "description": "实际值。文本/结构化数据直接内联；媒体与引用类型必须是对应 Ref 对象，不得内联二进制。",
+          "type": ["string", "number", "integer", "boolean", "null", "object", "array"]
+        }
+      },
+      "if": {
+        "properties": { "data_type": { "const": "custom" } },
+        "required": ["data_type"]
+      },
+      "then": { "required": ["custom_type"] }
+    },
+    "PortDirection": { "type": "string", "enum": ["input", "output"] },
+    "BindingKind": {
+      "type": "string",
+      "enum": ["data", "control", "config"],
+      "description": "画布连线的语义类别；三类连线独立校验、独立渲染。"
+    },
+    "ControlSignal": {
+      "type": "string",
+      "enum": ["release", "route", "retry", "abort", "approve", "reject", "skip"],
+      "description": "控制流信号；只走控制通道，不混入业务数据端口。"
+    }
+  }
+}
