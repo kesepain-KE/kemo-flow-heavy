@@ -567,7 +567,7 @@ impl ExecutorManager {
         let stdout = child.stdout.take().ok_or_else(|| {
             ExecutorFailure::new(ExecutorErrorCode::Crash, "执行器进程缺少 stdout")
         })?;
-        let stderr = child.stderr.take();
+        let mut stderr = child.stderr.take();
         let mut reader = BufReader::new(stdout);
 
         // 下发 hello_ack，随后等待执行器 hello。
@@ -580,10 +580,26 @@ impl ExecutorManager {
 
         let line = read_line(&mut reader, self.max_line_bytes).await?;
         let Some(line) = line else {
+            let mut diagnostic = String::new();
+            if let Some(mut stderr) = stderr.take() {
+                // 只收集已退出进程的剩余诊断，避免等待仍存活的子进程。
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    stderr.read_to_string(&mut diagnostic),
+                )
+                .await;
+                diagnostic.truncate(4000);
+            }
+            let status = child
+                .try_wait()
+                .ok()
+                .flatten()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "仍在运行".into());
             terminate(&mut child).await;
             return Err(ExecutorFailure::new(
                 ExecutorErrorCode::Crash,
-                "执行器在握手前退出",
+                format!("执行器在握手前退出（状态 {status}）：{diagnostic}"),
             ));
         };
         let message = decode_executor_line(&line).map_err(|error| {
