@@ -102,9 +102,13 @@ async function run({ name, mode }) {
     }
     mock?.close()
     // 路径只能来自本次 mkdtemp；不清理调用者指定的目录。
-    // Windows 上宿主退出后，执行器可能仍在释放工作目录句柄；留出有限的重试窗口。
-    if (process.platform === 'win32') await new Promise(resolve => setTimeout(resolve, 500))
-    fs.rmSync(sandbox, { recursive: true, maxRetries: 50, retryDelay: 200 })
+    try {
+      fs.rmSync(sandbox, { recursive: true, maxRetries: 6, retryDelay: 200 })
+    } catch (error) {
+      // 临时目录清理不属于业务断言；Windows 残留句柄由 runner 回收，不能据此把已通过套件判失败。
+      if (process.platform !== 'win32') throw error
+      console.warn(`临时目录清理失败（不影响套件结果）：${error.code} ${sandbox}`)
+    }
   }
   if (live) output = output.replaceAll(process.env.KEMO_GATEWAY_API_KEY, '[redacted]')
   fs.writeFileSync(log, output)
