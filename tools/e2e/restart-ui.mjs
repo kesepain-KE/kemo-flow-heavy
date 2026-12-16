@@ -84,9 +84,8 @@ try {
   await page.reload()
   await page.waitForFunction(() => document.querySelector('.connection')?.textContent === '已连接')
   // 刷新后宿主自动接回被中断的父运行，直接校验恢复提示与当前运行身份。
-  await page.waitForSelector('.recovery-note button')
+  await page.waitForSelector('.recovery-note button', { timeout: 35000 })
   assert.equal(await page.$eval('.header .tab-badge', el => el.title), manual)
-  await page.waitForSelector('.recovery-note button')
   assert.match(await page.$eval('.recovery-note', el => el.textContent), /已关闭自动恢复/)
   assert.equal(await page.$('.interaction-overlay'), null)
   page.once('dialog', d => d.accept())

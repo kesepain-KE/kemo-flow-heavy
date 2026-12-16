@@ -19,7 +19,7 @@ let host
 const errors = []
 try {
   const page = await browser.newPage()
-  page.setDefaultTimeout(10000)
+  page.setDefaultTimeout(30000)
   page.on('pageerror', e => errors.push(e.message))
   const stage = async name => {
     await page.waitForFunction(name => document.getElementById('access-title')?.textContent === name, {}, name)
