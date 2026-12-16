@@ -158,7 +158,7 @@ pub struct NodeExecutionResult {
 }
 
 /// 一次节点执行的全部上下文（与执行器协议 `execute` 对齐）。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ExecutionSpec {
     pub run_id: OpaqueId,
     pub node_id: OpaqueId,
@@ -185,6 +185,16 @@ pub struct ExecutionSpec {
     pub interactions: PendingInteractions,
 }
 
+impl std::fmt::Debug for ExecutionSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecutionSpec")
+            .field("run_id", &self.run_id)
+            .field("node_id", &self.node_id)
+            .field("executor", &self.executor)
+            .finish_non_exhaustive()
+    }
+}
+
 /// 已握手的执行器会话。
 #[derive(Debug)]
 struct ExecutorSession {
@@ -208,6 +218,9 @@ pub struct ExecutorManager {
     pub limits: ExecutorLimits,
     /// 未显式配置超时的节点默认超时。
     pub default_timeout: Duration,
+    node_bin: PathBuf,
+    python_bin: PathBuf,
+    gateway_key_env: String,
     max_line_bytes: u64,
     resident_idle: Duration,
     pool: Arc<tokio::sync::Mutex<HashMap<String, ResidentSlot>>>,
@@ -215,14 +228,48 @@ pub struct ExecutorManager {
 
 impl Default for ExecutorManager {
     fn default() -> Self {
-        let default_timeout = env_u64("KEMO_EXECUTOR_TIMEOUT_SECS")
-            .unwrap_or(DEFAULT_TIMEOUT_SECONDS)
-            .max(1);
-        let max_line_bytes =
-            env_u64("KEMO_EXECUTOR_MAX_LINE_BYTES").unwrap_or(DEFAULT_MAX_LINE_BYTES);
-        let resident_idle = env_u64("KEMO_RESIDENT_IDLE_SECS")
-            .unwrap_or(DEFAULT_RESIDENT_IDLE_SECONDS)
-            .max(1);
+        Self::configured(
+            DEFAULT_TIMEOUT_SECONDS,
+            DEFAULT_MAX_LINE_BYTES,
+            DEFAULT_RESIDENT_IDLE_SECONDS,
+            "node".into(),
+            "python".into(),
+            "KEMO_GATEWAY_API_KEY".into(),
+        )
+    }
+}
+
+impl ExecutorManager {
+    pub fn from_config(config: &crate::AppConfig) -> Self {
+        let runtime = &config.runtime;
+        Self::configured(
+            runtime.executor_timeout_seconds,
+            runtime.executor_max_line_bytes,
+            runtime.resident_idle_seconds,
+            runtime.node_bin.clone(),
+            runtime.python_bin.clone(),
+            config.gateway.api_key_env.clone(),
+        )
+    }
+
+    pub fn interpreter_for(&self, languages: &[String]) -> Option<PathBuf> {
+        languages
+            .iter()
+            .find_map(|language| match language.to_ascii_lowercase().as_str() {
+                "javascript" | "js" | "typescript" | "ts" | "node" => Some(self.node_bin.clone()),
+                "python" | "python3" => Some(self.python_bin.clone()),
+                _ => None,
+            })
+    }
+
+    fn configured(
+        default_timeout: u64,
+        max_line_bytes: u64,
+        resident_idle: u64,
+        node_bin: PathBuf,
+        python_bin: PathBuf,
+        gateway_key_env: String,
+    ) -> Self {
         Self {
             limits: ExecutorLimits {
                 max_concurrency: Some(4),
@@ -230,17 +277,26 @@ impl Default for ExecutorManager {
                 max_log_bytes: Some(1024 * 1024),
                 max_line_bytes: Some(max_line_bytes),
             },
+            node_bin,
+            python_bin,
+            gateway_key_env,
             default_timeout: Duration::from_secs(default_timeout),
             max_line_bytes,
             resident_idle: Duration::from_secs(resident_idle),
             pool: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
-}
 
-impl ExecutorManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 保留启动配置，但不跨注册快照复用已加载旧代码的进程。
+    pub fn with_fresh_pool(&self) -> Self {
+        Self {
+            pool: Default::default(),
+            ..self.clone()
+        }
     }
 
     /// 执行一个节点：按需走一次性进程或常驻会话。
@@ -349,7 +405,7 @@ impl ExecutorManager {
     where
         F: FnMut(ExecutorEvent) + Send,
     {
-        let endpoint = resolve_http_endpoint(&spec)?;
+        let endpoint = resolve_http_endpoint(&spec, &self.gateway_key_env)?;
         if spec.cancel.is_cancelled() {
             return Err(ExecutorFailure::new(
                 ExecutorErrorCode::Cancelled,
@@ -486,6 +542,9 @@ impl ExecutorManager {
             .current_dir(&spec.working_dir)
             // 网关密钥只通过执行上下文 secrets 注入给官方执行器，不进入所有子进程的环境。
             .env_remove("KEMO_GATEWAY_API_KEY")
+            .env_remove(&self.gateway_key_env)
+            .env_remove(crate::config::WEB_TOKEN)
+            .env_remove(crate::config::WEB_PASSWORD)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -508,7 +567,7 @@ impl ExecutorManager {
         let stdout = child.stdout.take().ok_or_else(|| {
             ExecutorFailure::new(ExecutorErrorCode::Crash, "执行器进程缺少 stdout")
         })?;
-        let stderr = child.stderr.take();
+        let mut stderr = child.stderr.take();
         let mut reader = BufReader::new(stdout);
 
         // 下发 hello_ack，随后等待执行器 hello。
@@ -521,10 +580,26 @@ impl ExecutorManager {
 
         let line = read_line(&mut reader, self.max_line_bytes).await?;
         let Some(line) = line else {
+            let mut diagnostic = String::new();
+            if let Some(mut stderr) = stderr.take() {
+                // 只收集已退出进程的剩余诊断，避免等待仍存活的子进程。
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    stderr.read_to_string(&mut diagnostic),
+                )
+                .await;
+                diagnostic.truncate(4000);
+            }
+            let status = child
+                .try_wait()
+                .ok()
+                .flatten()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "仍在运行".into());
             terminate(&mut child).await;
             return Err(ExecutorFailure::new(
                 ExecutorErrorCode::Crash,
-                "执行器在握手前退出",
+                format!("执行器在握手前退出（状态 {status}）：{diagnostic}"),
             ));
         };
         let message = decode_executor_line(&line).map_err(|error| {
@@ -619,7 +694,6 @@ impl ExecutorManager {
         let deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
         let mut ticker = tokio::time::interval(TICK_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut cancelled_sent = false;
 
         loop {
             tokio::select! {
@@ -842,16 +916,9 @@ impl ExecutorManager {
                     }
                 }
                 _ = ticker.tick() => {
-                    if spec.cancel.is_cancelled() && !cancelled_sent {
-                        cancelled_sent = true;
-                        let cancel = Cancel {
-                            request_id: request_id.clone(),
-                            reason: "用户取消运行".to_string(),
-                            deadline_ms: Some(2000),
-                        };
-                        let _ = send_line(stdin, &CoreToExecutor::Cancel(cancel)).await;
-                    }
-                    if cancelled_sent {
+                    if spec.cancel.is_cancelled() {
+                        // 运行器可能仍持有子进程；先给它一个有界的清理窗口，再回收执行器。
+                        cancel_session(stdin, reader, &request_id, self.max_line_bytes).await;
                         terminate(child).await;
                         return Err(ExecutorFailure::new(
                             ExecutorErrorCode::Cancelled,
@@ -860,6 +927,7 @@ impl ExecutorManager {
                     }
                 }
                 _ = tokio::time::sleep_until(deadline.unwrap()), if deadline.is_some() => {
+                    cancel_session(stdin, reader, &request_id, self.max_line_bytes).await;
                     terminate(child).await;
                     return Err(ExecutorFailure::new(
                         ExecutorErrorCode::Timeout,
@@ -953,6 +1021,7 @@ struct HttpExecutorResponse {
 /// 解析执行器的 `endpoint`：支持字面量 URL 与 `env:VAR`（先查节点 env，再查宿主环境）。
 fn resolve_http_endpoint(
     spec: &ExecutionSpec,
+    gateway_key_env: &str,
 ) -> std::result::Result<HttpEndpoint, ExecutorFailure> {
     let unavailable =
         |message: String| ExecutorFailure::new(ExecutorErrorCode::Unavailable, message);
@@ -962,6 +1031,13 @@ fn resolve_http_endpoint(
         .ok_or_else(|| unavailable("http 执行器缺少远程执行端点（entry）".to_string()))?;
     let value = if let Some(variable) = raw.strip_prefix("env:") {
         let variable = variable.trim();
+        if variable.eq_ignore_ascii_case("KEMO_GATEWAY_API_KEY")
+            || variable.eq_ignore_ascii_case(gateway_key_env)
+            || variable.eq_ignore_ascii_case(crate::config::WEB_TOKEN)
+            || variable.eq_ignore_ascii_case(crate::config::WEB_PASSWORD)
+        {
+            return Err(unavailable("远程端点不能引用宿主密钥".into()));
+        }
         let from_context = spec
             .context
             .env
@@ -1212,6 +1288,29 @@ fn parse_http_response(raw: &[u8]) -> std::result::Result<HttpExecutorResponse, 
     Ok(response)
 }
 
+async fn cancel_session(
+    stdin: &mut ChildStdin,
+    reader: &mut BufReader<ChildStdout>,
+    request_id: &OpaqueId,
+    max_bytes: u64,
+) {
+    let cancel = Cancel {
+        request_id: request_id.clone(),
+        reason: "运行取消或超时".to_string(),
+        deadline_ms: Some(800),
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(800), async {
+        if send_line(stdin, &CoreToExecutor::Cancel(cancel)).await.is_err() {
+            return;
+        }
+        while let Ok(Some(line)) = read_line(reader, max_bytes).await {
+            if matches!(decode_executor_line(&line), Ok(ExecutorToCore::Cancelled(ack)) if &ack.request_id == request_id) {
+                break;
+            }
+        }
+    }).await;
+}
+
 async fn graceful_shutdown(
     child: &mut Child,
     stdin: &mut ChildStdin,
@@ -1333,10 +1432,28 @@ async fn send_line<T: Serialize>(
     Ok(())
 }
 
+/// 正常执行和检查点恢复都不能把缺失的必需文件当作空输入继续传递。
+pub fn missing_required_file<'a>(
+    contract: &'a [Port],
+    outputs: &BTreeMap<String, Vec<DataValue>>,
+) -> Option<&'a Port> {
+    contract.iter().find(|port| {
+        port.required
+            && port.data_type == kemo_contracts::data::DataType::File
+            && outputs.get(&port.id).is_none_or(Vec::is_empty)
+    })
+}
+
 fn validate_result(
     result: ExecutionResult,
     contract: &[Port],
 ) -> std::result::Result<ExecutionResult, ExecutorFailure> {
+    if let Some(port) = missing_required_file(contract, &result.outputs) {
+        return Err(ExecutorFailure::new(
+            ExecutorErrorCode::InvalidOutput,
+            format!("缺少必需文件输出：{}", port.id),
+        ));
+    }
     for (port_id, values) in &result.outputs {
         let Some(port) = contract.iter().find(|port| &port.id == port_id) else {
             return Err(ExecutorFailure::new(
@@ -1387,12 +1504,6 @@ fn is_staged_file_hint(port: &Port, value: &kemo_contracts::data::DataValue) -> 
 /// 判断执行器是否声明了流式能力（Phase 0 仅用于提示）。
 pub fn supports_streaming(capabilities: &ExecutorCapabilities) -> bool {
     capabilities.streaming
-}
-
-fn env_u64(name: &str) -> Option<u64> {
-    std::env::var(name)
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
 }
 
 #[cfg(test)]
@@ -1455,6 +1566,21 @@ mod tests {
         };
         let error = validate_result(result, &contract).unwrap_err();
         assert_eq!(error.code, ExecutorErrorCode::InvalidOutput);
+    }
+
+    #[test]
+    fn required_file_groups_reject_missing_or_empty_values() {
+        let mut port = Port {
+            id: "docs".into(),
+            data_type: kemo_contracts::data::DataType::File,
+            dimension: kemo_contracts::data::Dimension::List,
+            ..Port::default()
+        };
+        let empty = BTreeMap::from([("docs".into(), vec![])]);
+        assert!(missing_required_file(std::slice::from_ref(&port), &BTreeMap::new()).is_some());
+        assert!(missing_required_file(std::slice::from_ref(&port), &empty).is_some());
+        port.required = false;
+        assert!(missing_required_file(&[port], &empty).is_none());
     }
 
     #[test]

@@ -6,15 +6,19 @@
 
 import type {
   ApiErrorBody,
+  BundleItem,
+  ResourceEdit,
+  ResourceEntry,
   AssetRecord,
   ExtensionSnapshot,
-  MarketInstallResult,
-  MarketPlan,
-  MarketListing,
-  MarketUninstallResult,
+  PackageInstallResult,
+  PackagePlan,
+  PackageUpload,
+  PackageUninstallResult,
   ModelCatalog,
   ModelProbeResult,
   NodeRunRecord,
+  Recovery,
   RunRecord,
   RuntimeEvent,
   ValidationReport,
@@ -36,9 +40,28 @@ export class ApiError extends Error {
   }
 }
 
+export interface WebSession {
+  stage: 'token' | 'user' | 'ready'
+  token_enabled: boolean
+  user_enabled: boolean
+  username: string | null
+  expires_ms: number | null
+}
+
+export type ArtifactTarget = { workflow_id: string; run_id: string } & (
+  { kind: 'file'; seq: number } | { kind: 'run' }
+)
+
 export interface ClientOptions {
   baseUrl?: string
   fetchImpl?: typeof fetch
+}
+
+type RunConnection = { base_url: string; api_key: string }
+interface RunOptions {
+  revision: number
+  gateway?: RunConnection
+  gateway_keys?: Record<string, RunConnection>
 }
 
 interface RequestOptions {
@@ -86,8 +109,24 @@ export class KemoClient {
     return request<T>(this.base, path, options, this.fetchImpl)
   }
 
+  session() {
+    return this.req<WebSession>('/auth/status')
+  }
+
+  verifyToken(token: string) {
+    return this.req<WebSession>('/auth/token', { method: 'POST', body: { token } })
+  }
+
+  login(username: string, password: string) {
+    return this.req<WebSession>('/auth/login', { method: 'POST', body: { username, password } })
+  }
+
+  logout() {
+    return this.req<WebSession>('/auth/logout', { method: 'POST', body: {} })
+  }
+
   health() {
-    return this.req<{ ok: boolean; product: string; framework: string; phase: number; runtime: string }>('/health')
+    return this.req<{ ok: boolean; product: string; framework: string; phase: number; runtime: string; native_export?: boolean }>('/health')
   }
 
   async extensions(): Promise<ExtensionSnapshot> {
@@ -116,23 +155,31 @@ export class KemoClient {
     return this.req<ModelProbeResult>('/models/probe', { method: 'POST', body })
   }
 
-  /** 扩展市场：列出市场条目与安装状态。 */
-  listMarket(): Promise<MarketListing> {
-    return this.req<MarketListing>('/market')
+  planPackages(packages: PackageUpload[]): Promise<PackagePlan> {
+    return this.req('/packages/plan', { method: 'POST', body: { packages } })
   }
 
-  /** 扩展市场：安装市场条目（复制到用户扩展目录并重载注册中心）。 */
-  planMarketEntry(entryId: string): Promise<MarketPlan> {
-    return this.req<MarketPlan>('/market/plan', { method: 'POST', body: { entry_id: entryId } })
+  installPackages(packages: PackageUpload[], confirmation: PackagePlan['install']): Promise<PackageInstallResult> {
+    return this.req('/packages/install', { method: 'POST', body: { packages, confirmation } })
   }
 
-  installMarketEntry(entryId: string, confirmation?: MarketPlan['install']): Promise<MarketInstallResult> {
-    return this.req<MarketInstallResult>('/market/install', { method: 'POST', body: { entry_id: entryId, confirmation } })
+  uninstallPackage(packageId: string): Promise<PackageUninstallResult> {
+    return this.req('/packages/uninstall', { method: 'POST', body: { package_id: packageId } })
   }
 
-  /** 扩展市场：卸载用户安装包（内置/开发包会被宿主拒绝）。 */
-  uninstallMarketPackage(packageId: string): Promise<MarketUninstallResult> {
-    return this.req<MarketUninstallResult>('/market/uninstall', { method: 'POST', body: { package_id: packageId } })
+  async listResources(): Promise<ResourceEntry[]> {
+    const data = await this.req<{ resources: ResourceEntry[] }>('/resources')
+    if (!Array.isArray(data.resources)) throw new ApiError(404, 'resources_missing', '当前宿主不支持资源管理器，请重启新版宿主')
+    return data.resources
+  }
+
+  async editResources(edit: ResourceEdit) {
+    const data = await this.req<{ ids: string[] }>('/resources', { method: 'POST', body: edit })
+    return data.ids
+  }
+
+  exportResources(ids: string[]) {
+    return this.req<{ format: 'kemo.resources/v1'; items: BundleItem[] }>('/resources/export', { method: 'POST', body: { ids } })
   }
 
   async listWorkflows(): Promise<Array<{ id: string; name: string; revision: number; updated_at?: string | null }>> {
@@ -145,8 +192,8 @@ export class KemoClient {
     return data.workflow
   }
 
-  async createWorkflow(name: string, description?: string): Promise<{ workflow: WorkflowDocument; revision: number }> {
-    return this.req(`/workflows`, { method: 'POST', body: { name, description } })
+  async createWorkflow(name: string, description?: string, parent?: string | null): Promise<{ workflow: WorkflowDocument; revision: number }> {
+    return this.req(`/workflows`, { method: 'POST', body: { name, description, parent } })
   }
 
   async updateWorkflow(document: WorkflowDocument): Promise<{ workflow: WorkflowDocument; revision: number }> {
@@ -161,10 +208,34 @@ export class KemoClient {
     return this.req<ValidationReport>(`/workflows/${encodeURIComponent(id)}/validate`, { method: 'POST', body: {} })
   }
 
-  createRun(workflowId: string) {
+  workflowTimer(workflowId: string) {
+    return this.req<{ timer: { next_at: number | null; last_run: string | null; notice: string | null } | null }>(
+      '/workflows/' + encodeURIComponent(workflowId) + '/timer')
+  }
+
+  workflowArtifacts(workflowId: string, offset: number, nodeId?: string, trashed = false) {
+    const query = new URLSearchParams({ offset: String(offset) })
+    if (nodeId) query.set('node_id', nodeId)
+    if (trashed) query.set('trashed', 'true')
+    return this.req<{ events: RuntimeEvent[]; has_more: boolean; trashed?: boolean }>('/workflows/' + encodeURIComponent(workflowId) + '/artifacts?' + query)
+  }
+
+  setArtifactTrash(items: ArtifactTarget[], trashed: boolean) {
+    return this.req<{ changed: number }>('/artifacts/trash', {
+      method: 'POST', body: { items, trashed },
+    })
+  }
+
+  saveArtifact(event: RuntimeEvent, directory: string) {
+    return this.req<{ saved: boolean }>('/artifacts/save', {
+      method: 'POST', body: { run_id: event.run_id, seq: event.seq, directory },
+    })
+  }
+
+  createRun(workflowId: string, options?: RunOptions) {
     return this.req<{ run_id: string; workflow_id: string; events_url: string; status: string }>(
       `/workflows/${encodeURIComponent(workflowId)}/runs`,
-      { method: 'POST', body: {} },
+      { method: 'POST', body: options ?? {} },
     )
   }
 
@@ -181,12 +252,27 @@ export class KemoClient {
     })
   }
 
-  listRuns() {
-    return this.req<{ runs: RunRecord[] }>('/runs')
+  listRuns(workflowId?: string) {
+    return this.req<{ runs: RunRecord[] }>(workflowId ? `/runs?workflow_id=${encodeURIComponent(workflowId)}` : '/runs')
+  }
+
+  listActiveRuns() {
+    return this.req<{ runs: Omit<RunRecord, 'error'>[]; attention?: Recovery[] }>('/runs/active')
   }
 
   getRun(runId: string) {
     return this.req<RunRecord>(`/runs/${encodeURIComponent(runId)}`)
+  }
+
+  async latestContinuation(run: RunRecord) {
+    const seen = new Set<string>()
+    while (run.recovery?.child_id && !seen.has(run.run_id)) {
+      seen.add(run.run_id)
+      const next = await this.getRun(run.recovery.child_id)
+      if (next.workflow_id !== run.workflow_id) throw new Error('检查点工作流不匹配')
+      run = next
+    }
+    return run
   }
 
   getRunNodes(runId: string) {
@@ -201,8 +287,8 @@ export class KemoClient {
     return this.req<{ cancelled: boolean }>(`/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST', body: {} })
   }
 
-  async resumeRun(runId: string): Promise<{ run_id: string; parent_run_id: string; workflow_id: string; trigger: string; status: string }> {
-    return this.req(`/runs/${encodeURIComponent(runId)}/resume`, { method: 'POST', body: {} })
+  async resumeRun(runId: string, options?: RunOptions): Promise<{ run_id: string; parent_run_id: string; workflow_id: string; trigger: string; status: string }> {
+    return this.req(`/runs/${encodeURIComponent(runId)}/resume`, { method: 'POST', body: options ?? {} })
   }
 
   async respondInteraction(runId: string, interactionId: string, decision: Record<string, unknown>): Promise<void> {
@@ -221,11 +307,15 @@ export class KemoClient {
   }
 
   /** 资产内容 URL（可直接用于 img/audio/video 的 src）。 */
-  assetUrl(assetId: string, options: { mimeType?: string; fileName?: string; download?: boolean } = {}): string {
+  assetUrl(assetId: string, options: { mimeType?: string; fileName?: string; download?: boolean; event?: Pick<RuntimeEvent, 'run_id' | 'seq'> } = {}): string {
     const query = new URLSearchParams()
+    if (options.event) {
+      query.set('run_id', options.event.run_id)
+      query.set('seq', String(options.event.seq))
+    }
     if (options.mimeType) query.set('mime', options.mimeType)
     if (options.fileName) query.set('file_name', options.fileName)
-    if (options.download) query.set('download', '1')
+    if (options.download) query.set('download', 'true')
     const suffix = query.toString() ? `?${query.toString()}` : ''
     return `${this.base}/assets/${encodeURIComponent(assetId)}/content${suffix}`
   }
@@ -239,7 +329,8 @@ export class KemoClient {
     if (options.fileName) query.set('file_name', options.fileName)
     if (options.source) query.set('source', options.source)
     const suffix = query.toString() ? `?${query.toString()}` : ''
-    const response = await this.fetchImpl(`${this.base}/assets${suffix}`, {
+    const { fetchImpl } = this
+    const response = await fetchImpl(`${this.base}/assets${suffix}`, {
       method: 'POST',
       headers: options.mimeType ? { 'content-type': options.mimeType } : undefined,
       body: data as BodyInit,

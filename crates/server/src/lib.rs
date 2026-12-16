@@ -10,7 +10,7 @@
 //! 同时更新 `runs` 与 `node_runs` 投影表；前端用 `since_seq` 增量轮询。
 
 pub mod http;
-pub mod market;
+pub mod packages;
 
 use std::path::PathBuf;
 

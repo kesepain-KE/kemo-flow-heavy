@@ -40,10 +40,9 @@ if not exist "apps\studio\dist\index.html" (
   echo [2/3] 复用已有 apps\studio\dist
 )
 
-echo [3/3] 构建并启动宿主： http://127.0.0.1:8790
-start "" cmd /c "timeout /t 2 >nul & start http://127.0.0.1:8790"
-cargo run -p kemo-cli -- serve --repo-root . --data-dir data-kemo --port 8790
-goto :eof
+echo [3/3] 启动宿主，访问地址见监听日志。
+cargo run -p kemo-cli -- serve %*
+exit /b %errorlevel%
 
 :fail
 echo.

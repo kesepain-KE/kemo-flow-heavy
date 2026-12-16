@@ -3,15 +3,11 @@ import type { ModuleInfo, RuntimeEvent, UiMount } from '@kemo/client'
 
 const BRIDGE_PROTOCOL = 'kemo.contracts/ui-bridge/v1'
 const MAX_REPLAY_EVENTS = 60
-const THEME_TOKENS = {
-  '--bg': '#f1f1f1',
-  '--paper': '#ffffff',
-  '--canvas': '#fafafa',
-  '--ink': '#171717',
-  '--muted': '#747474',
-  '--line': '#e0e0e0',
-  '--soft': '#f5f5f5',
-  '--accent': '#171717',
+const THEME_KEYS = ['--bg', '--paper', '--canvas', '--ink', '--muted', '--line', '--soft', '--accent']
+
+function themeTokens() {
+  const style = getComputedStyle(document.documentElement)
+  return Object.fromEntries(THEME_KEYS.map(key => [key, style.getPropertyValue(key).trim()]))
 }
 
 /** 动作请求上下文：扩展面板所属注册包与节点，供宿主定位 page/dialog 挂载点。 */
@@ -131,7 +127,7 @@ export function UiMountFrame({
           props: mount.props ?? {},
           ports: allowed('read_ports') ? { inputs: module.inputs, outputs: module.outputs } : undefined,
           capabilities,
-          theme: { mode: 'light', tokens: THEME_TOKENS },
+          theme: { mode: 'light', tokens: themeTokens() },
           locale: 'zh-CN',
         },
       })
@@ -208,6 +204,10 @@ export function UiMountFrame({
         case 'interaction_decision': {
           if (!allowed('interaction_submit')) break
           const interactionId = typeof data.interaction_id === 'string' ? data.interaction_id : ''
+          if (interactionId.startsWith('int_native_')) {
+            post({ type: 'notify', level: 'error', message: '本机工具授权须由工作台确认' })
+            break
+          }
           const decision =
             data.decision && typeof data.decision === 'object' && !Array.isArray(data.decision)
               ? (data.decision as Record<string, unknown>)
@@ -316,12 +316,7 @@ export function UiMountFrame({
           {status === 'ready' ? '扩展 UI' : status === 'loading' ? '加载中…' : '不可用'}
         </span>
       </div>
-      <div className="ui-bridge-hint">
-        {status === 'error'
-          ? hint
-          : '由注册包提供的 Bridge 面板：契约消息同步配置、订阅运行事件并请求受控动作。'}
-      </div>
-      {hint && status !== 'error' ? <div className="ui-bridge-hint">{hint}</div> : null}
+      {hint && <div className="ui-bridge-hint">{hint}</div>}
       {iframeUrl ? (
         <iframe
           key={JSON.stringify([module.ref, nodeId, iframeUrl, mount.component])}

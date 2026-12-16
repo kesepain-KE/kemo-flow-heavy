@@ -1,0 +1,45 @@
+# 复制为 kemo.toml 后按需修改；程序不会自动加载此模板。
+# 配置文件优先于环境变量。想沿用环境变量时请注释相应行。
+[server]
+host = "127.0.0.1"
+port = 8790
+data_dir = "data-kemo"
+static_dir = "apps/studio/dist"
+
+[auth]
+# 仅回环监听可同时关闭。两项都开启时先验证 Token，再验证用户名和密码。
+# 凭据只通过宿主环境变量提供：KEMO_WEB_ACCESS_TOKEN（至少 16 字符）、KEMO_WEB_PASSWORD（至少 8 字符）。
+token_enabled = false
+user_enabled = false
+username = ""
+session_minutes = 120
+# 经 HTTPS 访问时设为 true；HTTP 局域网请使用受信网络或安全隧道。
+cookie_secure = false
+
+[gateway]
+# 本地开发请显式改为 false。生产需填写可信官方包摘要并设置密钥环境变量。
+only = true
+base_url = "http://127.0.0.1:8531"
+package_sha256 = ""
+api_key_env = "KEMO_GATEWAY_API_KEY"
+allow_insecure_http = false
+catalog_ttl_seconds = 30
+request_timeout_seconds = 10
+exec_timeout_seconds = 120
+
+[runtime]
+# 重启时仅自动续跑可安全重放的检查点；关闭后仍修复中断状态，可在网页手动恢复。
+auto_resume = true
+extension_paths = []
+node_bin = "node"
+python_bin = "python"
+max_parallel = 4
+max_concurrent_runs = 4
+asset_quota_bytes = 536870912
+resident_idle_seconds = 60
+executor_timeout_seconds = 300
+executor_max_line_bytes = 4194304
+
+[desktop]
+# 留空使用用户目录；桌面版不复用 Web 数据目录。
+data_dir = ""

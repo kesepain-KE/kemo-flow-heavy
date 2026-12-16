@@ -223,6 +223,9 @@ pub struct Implementation {
     pub script: Option<QualifiedRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<QualifiedRef>,
+    /// 可选运行器只允许通过清单中的名称选择，节点不能自行指定入口。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtime_choices: BTreeMap<String, QualifiedRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<QualifiedRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,6 +244,21 @@ pub struct Implementation {
     pub max_depth: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_nodes: Option<u64>,
+}
+
+impl Implementation {
+    pub fn selected_runtime(&self, config: &Value) -> Result<Option<&QualifiedRef>, &'static str> {
+        if !self.runtime_choices.is_empty() {
+            if let Some(choice) = config.get("agent") {
+                return choice
+                    .as_str()
+                    .and_then(|id| self.runtime_choices.get(id))
+                    .map(Some)
+                    .ok_or("请选择已注册的智能体");
+            }
+        }
+        Ok(self.runtime.as_ref())
+    }
 }
 
 /// 执行限制。
@@ -781,6 +799,23 @@ impl PackageManifest {
         }
 
         if let Some(implementation) = &meta.implementation {
+            let choices = &implementation.runtime_choices;
+            if !choices.is_empty()
+                && (implementation.kind != "agent_runtime"
+                    || choices.len() > 64
+                    || choices
+                        .keys()
+                        .any(|id| id.trim().is_empty() || id.len() > 80)
+                    || !choices
+                        .values()
+                        .any(|r| Some(r) == implementation.runtime.as_ref()))
+            {
+                return Err(invalid_field(
+                    contribution,
+                    "implementation.runtime_choices",
+                    "运行器选项必须包含默认运行器且仅适用于 agent_runtime",
+                ));
+            }
             match implementation.kind.as_str() {
                 "declarative" => {}
                 "script" => {
@@ -1278,7 +1313,9 @@ mod tests {
         let manifest: PackageManifest = serde_json::from_value(without).unwrap();
         let policy = ManifestPolicy { gateway_only: true };
         let error = manifest.validate_with_policy(&policy).unwrap_err();
-        assert!(matches!(error, ManifestError::InvalidField { field, .. } if field == "declarative_only"));
+        assert!(
+            matches!(error, ManifestError::InvalidField { field, .. } if field == "declarative_only")
+        );
 
         let mut with = base;
         with["contributions"] = json!([

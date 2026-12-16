@@ -193,6 +193,7 @@
       "kind": "module",
       "id": "upper",
       "display": {
+        "tags": ["runtime-only"],
         "name": "文本大写"
       },
       "module_type": "script",
@@ -232,6 +233,7 @@
       "kind": "module",
       "id": "lower",
       "display": {
+        "tags": ["runtime-only"],
         "name": "文本小写"
       },
       "module_type": "script",
@@ -270,6 +272,7 @@
       "kind": "module",
       "id": "flaky",
       "display": {
+        "tags": ["runtime-only"],
         "name": "瞬时失败演示"
       },
       "module_type": "script",
@@ -336,6 +339,7 @@
       "kind": "module",
       "id": "slow",
       "display": {
+        "tags": ["runtime-only"],
         "name": "慢速透传"
       },
       "module_type": "script",
@@ -393,6 +397,257 @@
     },
     {
       "kind": "module",
+      "id": "timer",
+      "display": {
+        "name": "时间触发",
+        "description": "保存后由宿主按计划启动整个工作流，手动运行不等待。",
+        "tags": [
+          "flow-control"
+        ]
+      },
+      "module_type": "input",
+      "contract": {
+        "ports": {
+          "inputs": [],
+          "outputs": [
+            {
+              "id": "time",
+              "label": "触发时间",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ]
+        },
+        "control": {
+          "emits": [
+            "release"
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.text-tools/node-executor",
+        "entry": "modules/timer.js"
+      },
+      "limits": {
+        "timeout_seconds": 15
+      },
+      "ui": [
+        {
+          "mount": "inspector",
+          "kind": "declarative",
+          "title": "时间触发",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "title": "启用定时",
+                "default": false
+              },
+              "mode": {
+                "type": "string",
+                "title": "触发方式",
+                "default": "daily",
+                "enum": [
+                  "daily",
+                  "interval",
+                  "once"
+                ]
+              },
+              "time": {
+                "type": "string",
+                "title": "每天（宿主时间）",
+                "default": "09:00"
+              },
+              "minutes": {
+                "type": "integer",
+                "title": "间隔（分钟）",
+                "default": 60,
+                "minimum": 1,
+                "maximum": 525600
+              },
+              "at": {
+                "type": "string",
+                "title": "执行时间（本地）"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "loop_counter",
+      "display": {
+        "name": "循环分流",
+        "description": "按本次运行的轮次选择 A、B、C。将 A 或 B 连回数据上游的控制入口即可重跑。",
+        "tags": [
+          "flow-control"
+        ]
+      },
+      "module_type": "decision",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "本轮输入",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "text",
+              "label": "本轮结果",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            },
+            {
+              "id": "count",
+              "label": "当前轮次",
+              "data_type": "integer",
+              "dimension": "single",
+              "required": true
+            }
+          ]
+        },
+        "control": {
+          "emits": [
+            "route"
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.text-tools/node-executor",
+        "entry": "modules/loop_counter.js"
+      },
+      "limits": {
+        "timeout_seconds": 15
+      },
+      "ui": [
+        {
+          "mount": "inspector",
+          "kind": "declarative",
+          "title": "循环分流",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "start": {
+                "type": "integer",
+                "title": "B 起始轮次",
+                "minimum": 1,
+                "maximum": 20,
+                "default": 3
+              },
+              "end": {
+                "type": "integer",
+                "title": "B 截止轮次",
+                "minimum": 1,
+                "maximum": 20,
+                "default": 5
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "kind": "module",
+      "id": "all_of",
+      "display": {
+        "name": "条件汇合",
+        "description": "等待 A、B、C 三路文本全部就绪。条件留空要求非空，填写后要求与输入相等。",
+        "tags": [
+          "flow-control"
+        ]
+      },
+      "module_type": "decision",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "a",
+              "label": "A",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            },
+            {
+              "id": "b",
+              "label": "B",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            },
+            {
+              "id": "c",
+              "label": "C",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "d",
+              "label": "D · 合并文本",
+              "data_type": "string",
+              "dimension": "single",
+              "required": false
+            }
+          ]
+        },
+        "control": {
+          "emits": [
+            "release",
+            "skip"
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.text-tools/node-executor",
+        "entry": "modules/all_of.js"
+      },
+      "limits": {
+        "timeout_seconds": 15
+      },
+      "ui": [
+        {
+          "mount": "inspector",
+          "kind": "declarative",
+          "title": "条件汇合",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "a": {
+                "type": "string",
+                "title": "A 等于",
+                "default": ""
+              },
+              "b": {
+                "type": "string",
+                "title": "B 等于",
+                "default": ""
+              },
+              "c": {
+                "type": "string",
+                "title": "C 等于",
+                "default": ""
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "kind": "module",
       "id": "report",
       "display": {
         "name": "文本报告"
@@ -407,6 +662,13 @@
               "data_type": "string",
               "dimension": "single",
               "required": true
+            },
+            {
+              "id": "source_name",
+              "label": "文档名",
+              "data_type": "string",
+              "dimension": "single",
+              "required": false
             }
           ],
           "outputs": [
@@ -427,7 +689,24 @@
       "limits": {
         "timeout_seconds": 15,
         "max_output_bytes": 1048576
-      }
+      },
+      "ui": [
+        {
+          "mount": "inspector",
+          "kind": "declarative",
+          "title": "报告命名",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "file_name": {
+                "type": "string",
+                "title": "报告名称（可选）",
+                "description": "默认沿用上游单份交付物的名称，附加时间后保存为 Markdown。"
+              }
+            }
+          }
+        }
+      ]
     },
     {
       "kind": "module",
@@ -522,6 +801,7 @@
       "kind": "module",
       "id": "loop_gate",
       "display": {
+        "tags": ["runtime-only"],
         "name": "回环闸门"
       },
       "module_type": "decision",
@@ -645,6 +925,7 @@
       "kind": "module",
       "id": "prompt_template",
       "display": {
+        "tags": ["runtime-only"],
         "name": "提示词配置"
       },
       "module_type": "prompt",
@@ -696,6 +977,7 @@
       "kind": "module",
       "id": "api_config",
       "display": {
+        "tags": ["runtime-only"],
         "name": "KEMO 网关配置"
       },
       "module_type": "api_config",
@@ -729,6 +1011,11 @@
                 "title": "模型（来自 KEMO Gateway 目录）",
                 "x-ui-widget": "model-select"
               },
+              "reasoning_effort": {
+                "type": "string",
+                "title": "思考程度",
+                "enum": ["default", "none", "low", "medium", "high"]
+              },
               "temperature": {
                 "type": "number",
                 "title": "温度（可选，显式设置才会发送）",
@@ -745,6 +1032,7 @@
       "kind": "module",
       "id": "compose",
       "display": {
+        "tags": ["runtime-only"],
         "name": "配置组装"
       },
       "module_type": "script",
@@ -798,6 +1086,7 @@
       "kind": "module",
       "id": "agent_echo",
       "display": {
+        "tags": ["runtime-only"],
         "name": "Echo Agent",
         "description": "通过注册的 Agent Runtime 执行的示例 Agent 模块。"
       },
@@ -844,6 +1133,7 @@
       "kind": "module",
       "id": "text_pipeline",
       "display": {
+        "tags": ["runtime-only"],
         "name": "文本处理管线",
         "description": "把一个完整内嵌工作流（版本锁定）封装为可复用模块。"
       },

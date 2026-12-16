@@ -17,6 +17,8 @@ pub enum RuntimeError {
     Json(#[from] serde_json::Error),
     #[error("注册包清单不合法：{0}")]
     Manifest(#[from] ManifestError),
+    #[error("{0}")]
+    Resource(String),
     #[error("工作流静态校验失败：{0}")]
     InvalidWorkflow(String),
     #[error("未找到：{0}")]

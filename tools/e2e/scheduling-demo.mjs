@@ -1,14 +1,5 @@
 // Phase 2 资源调度验证：模块级并发治理、工作流并发上限、全局运行队列。
-import { spawn } from 'node:child_process'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
-
-const BASE = 'http://127.0.0.1:8790'
-// 二级宿主端口：避开独占模式验收宿主通常占用的 8791，可用 KEMO_E2E_SECONDARY_PORT 覆盖。
-const SECONDARY_PORT = Number(process.env.KEMO_E2E_SECONDARY_PORT ?? 8792)
-const SECONDARY_BASE = `http://127.0.0.1:${SECONDARY_PORT}`
-const REPO_ROOT = process.cwd()
+import { base as BASE, secondaryBase as SECONDARY_BASE } from './support/base.mjs'
 
 let passed = 0
 let failed = 0
@@ -37,20 +28,6 @@ async function api(base, method, pathname, body) {
     json = { raw: text }
   }
   return { status: response.status, body: json }
-}
-
-async function waitHealth(base, timeoutMs = 20000) {
-  const started = Date.now()
-  while (Date.now() - started < timeoutMs) {
-    try {
-      const health = await api(base, 'GET', '/api/health')
-      if (health.status === 200 && health.body?.ok) return true
-    } catch {
-      // server not ready yet
-    }
-    await sleep(120)
-  }
-  return false
 }
 
 async function createWorkflow(base) {
@@ -222,106 +199,74 @@ try {
 // ---------------------------------------------------------------------------
 // 4. 二级宿主 KEMO_MAX_CONCURRENT_RUNS=1：运行排队而不是并行
 // ---------------------------------------------------------------------------
-const dataDir = path.join(REPO_ROOT, 'data-kemo-sched')
-fs.rmSync(dataDir, { recursive: true, force: true })
-const secondary = spawn(path.join(REPO_ROOT, 'target', 'debug', 'kemo.exe'), [
-  'serve',
-  '--repo-root',
-  REPO_ROOT,
-  '--data-dir',
-  dataDir,
-  '--port',
-  String(SECONDARY_PORT),
-], {
-  cwd: REPO_ROOT,
-  env: { ...process.env, KEMO_GATEWAY_ONLY: 'false', KEMO_MAX_CONCURRENT_RUNS: '1' },
-  stdio: ['ignore', 'pipe', 'pipe'],
-})
-let secondaryLog = ''
-secondary.stdout?.on('data', (chunk) => {
-  secondaryLog += chunk.toString()
-})
-secondary.stderr?.on('data', (chunk) => {
-  secondaryLog += chunk.toString()
-})
-
+check('二级宿主启动', Boolean(SECONDARY_BASE))
+const queueId = await createWorkflow(SECONDARY_BASE)
 try {
-  const ready = await waitHealth(SECONDARY_BASE)
-  check('二级宿主启动', ready, ready ? '' : secondaryLog.slice(-400))
-  if (ready) {
-    const queueId = await createWorkflow(SECONDARY_BASE)
-    try {
-      await putDocument(SECONDARY_BASE, queueId, {
-        schema_version: 1,
-        id: queueId,
-        name: '排队运行',
-        revision: 1,
-        nodes: [
-          moduleNode('c1', 'kemo.builtin.text-tools/constant', '常量', { value: 'A' }),
-          moduleNode('s1', 'kemo.builtin.text-tools/slow', '慢速', { ms: 600 }),
-        ],
-        edges: [dataEdge('e1', 'c1', 'text', 's1', 'text_in')],
-      })
-      const first = await api(SECONDARY_BASE, 'POST', `/api/workflows/${queueId}/runs`, {})
-      const firstId = first.body.run_id
-      let firstRunning = false
-      for (let i = 0; i < 100; i += 1) {
-        const state = await api(SECONDARY_BASE, 'GET', `/api/runs/${firstId}`)
-        if (state.body?.state === 'running') {
-          firstRunning = true
-          break
-        }
-        await sleep(50)
-      }
-      check('第一运行进入 running', firstRunning)
-
-      const second = await api(SECONDARY_BASE, 'POST', `/api/workflows/${queueId}/runs`, {})
-      const secondId = second.body.run_id
-      // 同时采样两个运行：第二运行在第一运行结束前必须保持 created，且不得出现 running。
-      let secondRunningWhileFirstActive = false
-      let secondSawCreated = false
-      let firstTerminal = null
-      const samplingStarted = Date.now()
-      while (Date.now() - samplingStarted < 30000) {
-        const firstState = (await api(SECONDARY_BASE, 'GET', `/api/runs/${firstId}`)).body?.state
-        const secondState = (await api(SECONDARY_BASE, 'GET', `/api/runs/${secondId}`)).body?.state
-        if (firstTerminal === null) {
-          if (['succeeded', 'failed', 'cancelled', 'interrupted'].includes(firstState)) {
-            firstTerminal = firstState
-          } else {
-            if (secondState === 'running') secondRunningWhileFirstActive = true
-            if (secondState === 'created') secondSawCreated = true
-          }
-        } else if (secondState === 'succeeded' || ['failed', 'cancelled'].includes(secondState)) {
-          break
-        }
-        await sleep(50)
-      }
-      check('第一运行成功', firstTerminal === 'succeeded', String(firstTerminal))
-      check(
-        '第二运行在第一运行完成前保持 created 排队',
-        secondSawCreated && !secondRunningWhileFirstActive,
-        `created=${secondSawCreated} earlyRunning=${secondRunningWhileFirstActive}`,
-      )
-      const secondOutcome = await (async () => {
-        const started = Date.now()
-        while (Date.now() - started < 20000) {
-          const state = await api(SECONDARY_BASE, 'GET', `/api/runs/${secondId}`)
-          if (state.body?.state === 'succeeded') return 'succeeded'
-          if (['failed', 'cancelled'].includes(state.body?.state)) return state.body.state
-          await sleep(80)
-        }
-        return 'timeout'
-      })()
-      check('第二运行随后被推进并成功', secondOutcome === 'succeeded', secondOutcome)
-    } finally {
-      await cleanupWorkflow(SECONDARY_BASE, queueId)
+  await putDocument(SECONDARY_BASE, queueId, {
+    schema_version: 1,
+    id: queueId,
+    name: '排队运行',
+    revision: 1,
+    nodes: [
+      moduleNode('c1', 'kemo.builtin.text-tools/constant', '常量', { value: 'A' }),
+      moduleNode('s1', 'kemo.builtin.text-tools/slow', '慢速', { ms: 600 }),
+    ],
+    edges: [dataEdge('e1', 'c1', 'text', 's1', 'text_in')],
+  })
+  const first = await api(SECONDARY_BASE, 'POST', `/api/workflows/${queueId}/runs`, {})
+  const firstId = first.body.run_id
+  let firstRunning = false
+  for (let i = 0; i < 100; i += 1) {
+    const state = await api(SECONDARY_BASE, 'GET', `/api/runs/${firstId}`)
+    if (state.body?.state === 'running') {
+      firstRunning = true
+      break
     }
+    await sleep(50)
   }
+  check('第一运行进入 running', firstRunning)
+
+  const second = await api(SECONDARY_BASE, 'POST', `/api/workflows/${queueId}/runs`, {})
+  const secondId = second.body.run_id
+  // 同时采样两个运行：第二运行在第一运行结束前必须保持 created，且不得出现 running。
+  let secondRunningWhileFirstActive = false
+  let secondSawCreated = false
+  let firstTerminal = null
+  const samplingStarted = Date.now()
+  while (Date.now() - samplingStarted < 30000) {
+    const firstState = (await api(SECONDARY_BASE, 'GET', `/api/runs/${firstId}`)).body?.state
+    const secondState = (await api(SECONDARY_BASE, 'GET', `/api/runs/${secondId}`)).body?.state
+    if (firstTerminal === null) {
+      if (['succeeded', 'failed', 'cancelled', 'interrupted'].includes(firstState)) {
+        firstTerminal = firstState
+      } else {
+        if (secondState === 'running') secondRunningWhileFirstActive = true
+        if (secondState === 'created') secondSawCreated = true
+      }
+    } else if (secondState === 'succeeded' || ['failed', 'cancelled'].includes(secondState)) {
+      break
+    }
+    await sleep(50)
+  }
+  check('第一运行成功', firstTerminal === 'succeeded', String(firstTerminal))
+  check(
+    '第二运行在第一运行完成前保持 created 排队',
+    secondSawCreated && !secondRunningWhileFirstActive,
+    `created=${secondSawCreated} earlyRunning=${secondRunningWhileFirstActive}`,
+  )
+  const secondOutcome = await (async () => {
+    const started = Date.now()
+    while (Date.now() - started < 20000) {
+      const state = await api(SECONDARY_BASE, 'GET', `/api/runs/${secondId}`)
+      if (state.body?.state === 'succeeded') return 'succeeded'
+      if (['failed', 'cancelled'].includes(state.body?.state)) return state.body.state
+      await sleep(80)
+    }
+    return 'timeout'
+  })()
+  check('第二运行随后被推进并成功', secondOutcome === 'succeeded', secondOutcome)
 } finally {
-  secondary.kill()
-  await sleep(400)
-  fs.rmSync(dataDir, { recursive: true, force: true })
+  await cleanupWorkflow(SECONDARY_BASE, queueId)
 }
 
 console.log(`\n${passed} passed, ${failed} failed`)

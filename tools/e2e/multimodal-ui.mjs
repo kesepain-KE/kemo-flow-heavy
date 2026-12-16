@@ -2,9 +2,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import puppeteer from 'puppeteer-core'
+import { executablePath } from './support/browser.mjs'
 
-const BASE = 'http://127.0.0.1:8790'
-const EDGE = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'
+import { base as BASE } from './support/base.mjs'
 const outDir = path.resolve('tools/e2e/out')
 fs.mkdirSync(outDir, { recursive: true })
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -78,7 +78,7 @@ const documentResponse = await fetch(`${BASE}/api/workflows/${encodeURIComponent
 check('创建多模态 UI 夹具工作流', documentResponse.ok, `${workflow.id}`)
 
 const browser = await puppeteer.launch({
-  executablePath: EDGE,
+  executablePath,
   headless: 'new',
   args: ['--window-size=1680,1000'],
 })
@@ -130,6 +130,11 @@ try {
     return { status: response.status, type: response.headers.get('content-type'), length: (await response.arrayBuffer()).byteLength }
   }, preview.src)
   check('预览图片实际加载成功', imageBytes.status === 200 && imageBytes.type === 'image/png' && imageBytes.length === png.length, JSON.stringify(imageBytes))
+  const download = await page.$eval('.artifact-download', async link => {
+    const response = await fetch(link.href)
+    return { status: response.status, disposition: response.headers.get('content-disposition'), size: (await response.arrayBuffer()).byteLength }
+  })
+  check('产物下载返回附件与完整内容', download.status === 200 && download.disposition?.startsWith('attachment;') && download.size === png.length, JSON.stringify(download))
   check('页面无脚本错误', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | '))
 
   await page.screenshot({ path: path.join(outDir, '08-multimodal-preview.png') })

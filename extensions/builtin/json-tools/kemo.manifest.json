@@ -41,6 +41,7 @@
       "kind": "module",
       "id": "source",
       "display": {
+        "tags": ["runtime-only"],
         "name": "JSON 文档输入"
       },
       "module_type": "input",
@@ -90,6 +91,7 @@
       "kind": "module",
       "id": "extract",
       "display": {
+        "tags": ["runtime-only"],
         "name": "字段抽取"
       },
       "module_type": "script",
@@ -154,6 +156,7 @@
       "kind": "module",
       "id": "template",
       "display": {
+        "tags": ["runtime-only"],
         "name": "模板渲染与审批"
       },
       "module_type": "script",
@@ -222,6 +225,7 @@
       "kind": "module",
       "id": "save",
       "display": {
+        "tags": ["runtime-only"],
         "name": "结果文件输出"
       },
       "module_type": "output",

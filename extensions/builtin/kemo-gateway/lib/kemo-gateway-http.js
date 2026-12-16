@@ -24,6 +24,28 @@ function normalizeBaseUrl(value) {
   return url.replace(/\/+$/, '')
 }
 
+function gatewayConnection(context, config, modelConfig = {}) {
+  const host = normalizeBaseUrl(context.env?.KEMO_GATEWAY_BASE_URL)
+  const secret = context.secrets?.KEMO_GATEWAY_API_KEY
+  // 本次运行地址与凭据成对绑定；工作流中的旧地址和密钥均不得覆盖它们。
+  const runOrigin = context.env?.KEMO_RUN_GATEWAY_ORIGIN
+  if (runOrigin) return { baseUrl: runOrigin, apiKey: secret || '', enforced: false }
+  const enforced = Boolean(host && secret)
+  const baseUrl = enforced ? host : normalizeBaseUrl(modelConfig.base_url || config.base_url)
+  if (!baseUrl) throw new Error('请先填写网关地址')
+  const apiKey = secret || modelConfig.api_key || config.api_key || context.secrets?.KEMO_MODEL_API_KEY || ''
+  return { baseUrl, apiKey, enforced }
+}
+
+function applyGeneration(body, config) {
+  if (typeof config.temperature === 'number') body.generation = { temperature: config.temperature }
+  const effort = config.reasoning_effort
+  if (effort === undefined || effort === 'default') return
+  if (effort === 'none') body.reasoning = { enabled: false }
+  else if (['low', 'medium', 'high'].includes(effort)) body.reasoning = { enabled: true, effort, return: 'auto' }
+  else throw new Error('无效的思考程度')
+}
+
 function clampTimeoutSeconds(config, fallback = 10, max = 60) {
   const raw = config && typeof config.timeout_seconds === 'number' ? config.timeout_seconds : fallback
   return Math.min(max, Math.max(1, raw))
@@ -71,7 +93,7 @@ async function requestJson(url, options = {}) {
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
       // 独占要求：网关请求禁止重定向（3xx 视为协议错误，避免出口被重定向劫持）。
       redirect: 'manual',
-      signal: controller.signal,
+      signal: options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal,
     })
     const text = await response.text()
     let json = null
@@ -214,9 +236,7 @@ function buildChatRequest(config, userText, requestId, stream) {
       },
     ],
   }
-  if (typeof config.temperature === 'number') {
-    body.generation = { temperature: config.temperature }
-  }
+  applyGeneration(body, config)
   return body
 }
 
@@ -247,7 +267,8 @@ async function gatewayChat(config = {}, userText) {
   const response = await requestJson(`${base}/model/responses`, {
     method: 'POST',
     headers,
-    timeoutMs: clampTimeoutSeconds(config) * 1000,
+    timeoutMs: clampTimeoutSeconds(config, 10, 600) * 1000,
+    signal: config.signal,
     body,
   })
   if (response.status === 0) throw new Error(`连接 Kemo Gateway 失败：${response.error}`)
@@ -299,6 +320,24 @@ async function gatewayChatStream(config = {}, userText, onDelta) {
   const { base } = validateChatArgs(config, userText)
   const requestId = makeRequestId()
   const body = buildChatRequest(config, userText, requestId, true)
+  const { terminal, text, firstDeltaAt, deltaCount, startedAt, responseId } =
+    await streamResponse(config, base, body, onDelta)
+  const finalText = text || extractAssistantText(terminal)
+  if (!finalText) throw new Error('Kemo Gateway 流式响应没有 assistant 文本输出')
+  return {
+    text: finalText,
+    request_id: requestId,
+    response_id: terminal.id || responseId,
+    model: terminal.model,
+    usage: terminal.usage,
+    latency_ms: Date.now() - startedAt,
+    first_delta_ms: firstDeltaAt === null ? null : firstDeltaAt - startedAt,
+    delta_count: deltaCount,
+  }
+}
+
+async function streamResponse(config, base, body, onDelta, allowJson = false) {
+  const requestId = body.request_id
   const headers = chatHeaders(config.api_key, requestId, true)
   const timeoutMs = clampTimeoutSeconds(config, 120, 600) * 1000
   const controller = new AbortController()
@@ -308,9 +347,10 @@ async function gatewayChatStream(config = {}, userText, onDelta) {
   try {
     response = await fetch(`${base}/model/responses`, {
       method: 'POST',
+      redirect: 'manual',
       headers,
       body: JSON.stringify(body),
-      signal: controller.signal,
+      signal: config.signal ? AbortSignal.any([controller.signal, config.signal]) : controller.signal,
     })
   } catch (error) {
     clearTimeout(timer)
@@ -334,6 +374,10 @@ async function gatewayChatStream(config = {}, userText, onDelta) {
     throw httpError(payload, response.status, text)
   }
   const contentType = response.headers.get('content-type') || ''
+  if (allowJson && contentType.includes('application/json')) {
+    try { return { terminal: await response.json() } }
+    finally { clearTimeout(timer) }
+  }
   if (!contentType.includes('text/event-stream')) {
     clearTimeout(timer)
     throw new Error(`Kemo Gateway 流式响应 content-type 非 text/event-stream：${contentType}`)
@@ -447,18 +491,33 @@ async function gatewayChatStream(config = {}, userText, onDelta) {
   if (terminal.request_id && terminal.request_id !== requestId) {
     throw new Error('Kemo Gateway 终态 request_id 与请求不一致')
   }
-  const finalText = text || extractAssistantText(terminal)
-  if (!finalText) throw new Error('Kemo Gateway 流式响应没有 assistant 文本输出')
-  return {
-    text: finalText,
-    request_id: requestId,
-    response_id: terminal.id || responseId,
-    model: terminal.model,
-    usage: terminal.usage,
-    latency_ms: Date.now() - startedAt,
-    first_delta_ms: firstDeltaAt === null ? null : firstDeltaAt - startedAt,
-    delta_count: deltaCount,
+  return { terminal, text, firstDeltaAt, deltaCount, startedAt, responseId }
+}
+
+// 只执行一次推理。工具声明及历史来自本次 CLI 请求，调用与后续轮次由 CLI 自己管理。
+async function gatewayAgentTurn(config, turn, onDelta) {
+  const requestId = makeRequestId()
+  const base = normalizeBaseUrl(config.base_url)
+  const body = { ...turn, protocol_version: PROTOCOL_VERSION, request_id: requestId,
+    model: config.model, stream: Boolean(onDelta) }
+  applyGeneration(body, config)
+  let payload
+  if (body.stream) {
+    const result = await streamResponse(config, base, body, onDelta, true)
+    payload = result.terminal
+  } else {
+    const response = await requestJson(base + '/model/responses', {
+      method: 'POST', headers: chatHeaders(config.api_key, requestId, false), body,
+      timeoutMs: clampTimeoutSeconds(config, 120, 600) * 1000, signal: config.signal,
+    })
+    if (!response.status) throw new Error('连接 Kemo Gateway 失败：' + response.error)
+    if (!response.ok) throw httpError(response.json, response.status, response.text)
+    payload = response.json
   }
+  assertToolResponse(payload, requestId)
+  const calls = responseToolCalls(payload)
+  if (payload.status === 'requires_action' && !calls.length) throw new Error('网关要求执行工具但没有返回调用')
+  return { text: extractAssistantText(payload), calls, usage: payload.usage }
 }
 
 function makeItemId(prefix) {
@@ -542,7 +601,7 @@ function buildToolRequest(config, userText, requestId, history, tools, toolChoic
     tools,
   }
   if (toolChoice === 'required') body.tool_choice = { mode: 'required' }
-  if (typeof config.temperature === 'number') body.generation = { temperature: config.temperature }
+  applyGeneration(body, config)
   return body
 }
 
@@ -594,6 +653,7 @@ async function gatewayChatWithTools(config = {}, userText, options = {}) {
       headers,
       body,
       timeoutMs,
+      signal: config.signal,
     })
     totalLatency += response.latency_ms || 0
     if (response.status === 0) throw new Error(`连接 Kemo Gateway 失败：${response.error}`)
@@ -621,6 +681,7 @@ async function gatewayChatWithTools(config = {}, userText, options = {}) {
     }
     for (const rawCall of calls) {
       const call = normalizeToolCall(rawCall)
+      if (!tools.some(tool => tool.name === call.name)) throw new Error('网关请求了未授权工具')
       const result = runTool(call.name, call.arguments)
       executed.push({ round, name: call.name, is_error: result.is_error })
       log('info', `工具调用：${call.name}${result.is_error ? '（失败）' : ''}`, {
@@ -636,7 +697,7 @@ async function gatewayChatWithTools(config = {}, userText, options = {}) {
 
 function requireRetrievalArgs(config, what) {
   const base = normalizeBaseUrl(config && config.base_url)
-  if (!base) throw new Error(`缺少 Kemo Gateway 地址：请在「模型配置」节点填写 base_url`)
+  if (!base) throw new Error(`缺少 Kemo Gateway 地址：请在工作台设置中连接网关`)
   const model = config && typeof config.model === 'string' ? config.model.trim() : ''
   if (!model) throw new Error(`缺少模型 ID：请在 ${what} 节点或「模型配置」节点填写 model`)
   return base
@@ -807,6 +868,7 @@ async function rerankDocuments(config = {}, options = {}) {
 
 module.exports = {
   PROTOCOL_VERSION,
+  gatewayConnection,
   normalizeBaseUrl,
   clampTimeoutSeconds,
   makeRequestId,
@@ -814,6 +876,8 @@ module.exports = {
   gatewayChat,
   gatewayChatStream,
   gatewayChatWithTools,
+  gatewayAgentTurn,
+  makeItemId,
   embedTexts,
   rerankDocuments,
   requestJson,

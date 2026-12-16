@@ -3,6 +3,11 @@
 //! 事件表是运行状态的事实源；`runs.state` 与 `node_runs.state` 是便于查询的投影。
 //! 连接按调用方持有（每个 HTTP 请求/每个后台任务一个连接），SQLite WAL 允许多读者单写者。
 
+mod recovery;
+pub mod resources;
+pub mod timers;
+pub use recovery::Recovery;
+
 use std::path::Path;
 
 use chrono::Utc;
@@ -16,6 +21,21 @@ use kemo_contracts::ids::OpaqueId;
 use crate::cache::CachedNodeOutput;
 use crate::error::{Result, RuntimeError};
 use crate::workflow::WorkflowDocument;
+
+/// 显式区分整次运行与单个文件，避免漏传 seq 时误操作整个文件夹。
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ArtifactTarget {
+    File {
+        workflow_id: String,
+        run_id: String,
+        seq: u64,
+    },
+    Run {
+        workflow_id: String,
+        run_id: String,
+    },
+}
 
 /// 当前时间（RFC 3339，UTC，毫秒）。
 pub fn now_rfc3339() -> String {
@@ -127,9 +147,9 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        self.conn
-            .execute_batch(
-                "
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "
                 CREATE TABLE IF NOT EXISTS workflows (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -139,6 +159,37 @@ impl Store {
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS workflow_resources (
+                    id TEXT PRIMARY KEY,
+                    workflow_id TEXT UNIQUE REFERENCES workflows(id) ON DELETE CASCADE,
+                    folder_name TEXT,
+                    parent_id TEXT REFERENCES workflow_resources(id),
+                    original_parent TEXT,
+                    trash_root TEXT,
+                    deleted_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    CHECK ((workflow_id IS NULL AND folder_name IS NOT NULL)
+                        OR (workflow_id IS NOT NULL AND id = workflow_id AND folder_name IS NULL))
+                );
+                CREATE INDEX IF NOT EXISTS idx_resources_parent ON workflow_resources(parent_id);
+                CREATE TRIGGER IF NOT EXISTS resource_after_insert AFTER INSERT ON workflows
+                BEGIN
+                    INSERT INTO workflow_resources(id,workflow_id,created_at,updated_at)
+                    VALUES(new.id,new.id,new.created_at,new.updated_at);
+                END;
+                INSERT INTO workflow_resources(id,workflow_id,created_at,updated_at)
+                    SELECT id,id,created_at,updated_at FROM workflows w
+                    WHERE NOT EXISTS(SELECT 1 FROM workflow_resources r WHERE r.workflow_id=w.id);
+
+                CREATE TABLE IF NOT EXISTS workflow_timers (
+                    workflow_id TEXT PRIMARY KEY REFERENCES workflows(id) ON DELETE CASCADE,
+                    spec TEXT NOT NULL,
+                    next_at INTEGER,
+                    last_run TEXT,
+                    notice TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_timers_next ON workflow_timers(next_at);
                 CREATE TABLE IF NOT EXISTS runs (
                     run_id TEXT PRIMARY KEY,
                     workflow_id TEXT NOT NULL,
@@ -148,6 +199,12 @@ impl Store {
                     error_json TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS run_recovery (
+                    parent_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
+                    child_id TEXT UNIQUE REFERENCES runs(run_id),
+                    reason TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS node_runs (
@@ -171,6 +228,13 @@ impl Store {
                     PRIMARY KEY (run_id, seq)
                 );
 
+                CREATE TABLE IF NOT EXISTS artifact_trash (
+                    run_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    PRIMARY KEY (run_id, seq),
+                    FOREIGN KEY (run_id, seq) REFERENCES events(run_id, seq) ON DELETE CASCADE
+                );
+
                 CREATE TABLE IF NOT EXISTS node_cache (
                     cache_key TEXT PRIMARY KEY,
                     value_json TEXT NOT NULL,
@@ -187,11 +251,13 @@ impl Store {
                     created_at TEXT NOT NULL
                 );
 
+                CREATE INDEX IF NOT EXISTS idx_runs_workflow ON runs(workflow_id, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_runs_created ON runs(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_assets_created ON assets(created_at DESC);
                 ",
-            )
-            .map_err(RuntimeError::Store)?;
+        )
+        .map_err(RuntimeError::Store)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -199,17 +265,29 @@ impl Store {
 
     /// 保存工作流：revision 自增（首次为 1），返回新的 revision。
     pub fn save_workflow(&self, document: &mut WorkflowDocument) -> Result<u64> {
-        let existing: Option<u64> = self
+        if self.conn.is_autocommit() {
+            return self.transaction(|| self.save_workflow(document));
+        }
+        let existing: Option<(u64, bool)> = self
             .conn
             .query_row(
-                "SELECT revision FROM workflows WHERE id = ?1",
+                "SELECT w.revision,r.trash_root IS NOT NULL FROM workflows w
+                 JOIN workflow_resources r ON r.workflow_id=w.id WHERE w.id=?1",
                 params![document.id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(RuntimeError::Store)?;
         let now = now_rfc3339();
-        let revision = existing.map_or(1, |value| value + 1);
+        let revision = match existing {
+            Some((_, true)) => {
+                return Err(RuntimeError::Resource(
+                    "工作流已移入回收站，请先恢复".into(),
+                ))
+            }
+            Some((value, false)) => value + 1,
+            None => 1,
+        };
         document.revision = revision;
         document.updated_at = Some(now.clone());
         if document.created_at.is_none() {
@@ -236,6 +314,7 @@ impl Store {
                 ],
             )
             .map_err(RuntimeError::Store)?;
+        self.sync_timer(document)?;
         Ok(revision)
     }
 
@@ -243,7 +322,7 @@ impl Store {
         let raw: Option<String> = self
             .conn
             .query_row(
-                "SELECT document_json FROM workflows WHERE id = ?1",
+                "SELECT document_json FROM workflows w JOIN workflow_resources r ON w.id=r.workflow_id WHERE w.id = ?1 AND r.trash_root IS NULL",
                 params![id],
                 |row| row.get(0),
             )
@@ -259,7 +338,7 @@ impl Store {
         let mut statement = self
             .conn
             .prepare(
-                "SELECT id, name, revision, document_json, updated_at FROM workflows ORDER BY updated_at DESC, id",
+                "SELECT w.id, w.name, w.revision, w.document_json, w.updated_at FROM workflows w JOIN workflow_resources r ON w.id=r.workflow_id WHERE r.trash_root IS NULL ORDER BY w.updated_at DESC, w.id",
             )
             .map_err(RuntimeError::Store)?;
         let rows = statement
@@ -292,11 +371,14 @@ impl Store {
     }
 
     pub fn delete_workflow(&self, id: &str) -> Result<bool> {
-        let affected = self
-            .conn
-            .execute("DELETE FROM workflows WHERE id = ?1", params![id])
-            .map_err(RuntimeError::Store)?;
-        Ok(affected > 0)
+        if self.workflow(id)?.is_none() {
+            return Ok(false);
+        }
+        self.edit_resources(resources::ResourceEdit::Trash {
+            ids: vec![id.into()],
+            expected: vec![id.into()],
+        })?;
+        Ok(true)
     }
 
     // ---- 运行 -------------------------------------------------------------
@@ -343,7 +425,8 @@ impl Store {
         };
         self.conn
             .execute(
-                "UPDATE runs SET state = ?2, error_json = COALESCE(?3, error_json), updated_at = ?4 WHERE run_id = ?1",
+                "UPDATE runs SET state = ?2, error_json = COALESCE(?3, error_json), updated_at = ?4
+                 WHERE run_id = ?1 AND NOT (state = 'cancelling' AND ?2 IN ('running','waiting_interaction','paused'))",
                 params![run_id.as_str(), state.as_str(), error_json, now],
             )
             .map_err(RuntimeError::Store)?;
@@ -400,15 +483,23 @@ impl Store {
     }
 
     pub fn list_runs(&self, limit: u32) -> Result<Vec<RunSummary>> {
+        self.list_workflow_runs(None, limit)
+    }
+
+    pub fn list_workflow_runs(
+        &self,
+        workflow_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<RunSummary>> {
         let mut statement = self
             .conn
             .prepare(
                 "SELECT run_id, workflow_id, workflow_revision, state, created_at, updated_at
-                 FROM runs ORDER BY created_at DESC, run_id DESC LIMIT ?1",
+                 FROM runs WHERE ?2 IS NULL OR workflow_id = ?2 ORDER BY created_at DESC, run_id DESC LIMIT ?1",
             )
             .map_err(RuntimeError::Store)?;
         let rows = statement
-            .query_map(params![limit], |row| {
+            .query_map(params![limit, workflow_id], |row| {
                 Ok(RunSummary {
                     run_id: row
                         .get::<_, String>(0)?
@@ -553,6 +644,102 @@ impl Store {
             )
             .map_err(RuntimeError::Store)?;
         Ok(affected > 0)
+    }
+
+    /// 产物属于运行而非上传记录。只按工作流查询产物事件，不加载快照和普通日志。
+    pub fn workflow_artifacts(
+        &self,
+        workflow_id: &str,
+        node: Option<&str>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<Envelope>> {
+        self.artifact_page(workflow_id, node, limit, offset, false)
+    }
+
+    pub fn artifact_page(
+        &self,
+        workflow_id: &str,
+        node: Option<&str>,
+        limit: u32,
+        offset: u32,
+        trashed: bool,
+    ) -> Result<Vec<Envelope>> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT e.event_json FROM runs r JOIN events e ON e.run_id = r.run_id
+             WHERE r.workflow_id = ?1 AND json_extract(e.event_json, '$.type') = 'node.artifact'
+               AND (?2 IS NULL OR json_extract(e.event_json, '$.node_id') = ?2)
+               AND EXISTS (SELECT 1 FROM artifact_trash t WHERE t.run_id=e.run_id AND t.seq=e.seq) = ?5
+             ORDER BY r.created_at DESC, r.run_id DESC, e.seq DESC LIMIT ?3 OFFSET ?4",
+            )
+            .map_err(RuntimeError::Store)?;
+        let rows = statement
+            .query_map(params![workflow_id, node, limit, offset, trashed], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(RuntimeError::Store)?;
+        rows.map(|row| Ok(serde_json::from_str(&row.map_err(RuntimeError::Store)?)?))
+            .collect()
+    }
+
+    /// 回收只改变产物列表的可见性，保留不可变事件和可被多次引用的 CAS 内容。
+    pub fn set_artifact_trash(&self, items: &[ArtifactTarget], trashed: bool) -> Result<usize> {
+        if items.is_empty() || items.len() > 1000 {
+            return Err(RuntimeError::Resource(
+                "每次请选择 1–1000 个文件或运行文件夹".into(),
+            ));
+        }
+        self.transaction(|| {
+            let mut find = self.conn.prepare(
+                "SELECT e.seq FROM runs r JOIN events e ON e.run_id = r.run_id
+                 WHERE r.workflow_id = ?1 AND r.run_id = ?2 AND e.seq BETWEEN ?3 AND ?4
+                   AND json_extract(e.event_json, '$.type') = 'node.artifact'",
+            )?;
+            let mut edit = self.conn.prepare(if trashed {
+                "INSERT OR IGNORE INTO artifact_trash (run_id,seq) VALUES (?1,?2)"
+            } else {
+                "DELETE FROM artifact_trash WHERE run_id = ?1 AND seq = ?2"
+            })?;
+            let mut changed = 0;
+            for item in items {
+                let (workflow, run, seq) = match item {
+                    ArtifactTarget::File {
+                        workflow_id,
+                        run_id,
+                        seq,
+                    } => (workflow_id, run_id, Some(*seq)),
+                    ArtifactTarget::Run {
+                        workflow_id,
+                        run_id,
+                    } => (workflow_id, run_id, None),
+                };
+                let mut rows = find.query(params![
+                    workflow,
+                    run,
+                    seq.unwrap_or(0),
+                    seq.unwrap_or(i64::MAX as u64)
+                ])?;
+                let mut found = false;
+                while let Some(row) = rows.next()? {
+                    found = true;
+                    changed += edit.execute(params![run, row.get::<_, u64>(0)?])?;
+                }
+                if !found {
+                    return Err(RuntimeError::not_found("工作流下没有对应的运行产物"));
+                }
+            }
+            Ok(changed)
+        })
+    }
+
+    pub fn artifact_event(&self, run_id: &str, seq: u64) -> Result<Option<Envelope>> {
+        let raw: Option<String> = self.conn.query_row(
+            "SELECT event_json FROM events WHERE run_id = ?1 AND seq = ?2 AND json_extract(event_json, '$.type') = 'node.artifact'",
+            params![run_id, seq], |row| row.get(0),
+        ).optional().map_err(RuntimeError::Store)?;
+        Ok(raw.map(|value| serde_json::from_str(&value)).transpose()?)
     }
 
     pub fn events_since(&self, run_id: &str, since_seq: u64) -> Result<Vec<Envelope>> {
@@ -835,6 +1022,35 @@ mod tests {
         assert_eq!(store.events_since("run_test", 0).unwrap().len(), 1);
         assert_eq!(store.events_since("run_test", 1).unwrap().len(), 0);
         assert_eq!(store.last_event("run_test").unwrap().unwrap().0, 1);
+        assert!(store.artifact_event("run_test", 1).unwrap().is_none());
+        for seq in 2..=4 {
+            let mut artifact = Envelope::new(
+                run_id.clone(),
+                seq,
+                format!("evt_{seq}").parse().unwrap(),
+                now_rfc3339(),
+                EventType::NodeArtifact,
+                serde_json::json!({ "file_name": "结果.md" }),
+            );
+            artifact.node_id = Some(if seq == 3 { "other" } else { "export" }.parse().unwrap());
+            store.append_event(&artifact).unwrap();
+        }
+        let page = store
+            .workflow_artifacts("wf_test", Some("export"), 1, 1)
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].seq, 2);
+        assert_eq!(
+            store
+                .workflow_artifacts("wf_test", None, 10, 0)
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(store
+            .workflow_artifacts("another", None, 10, 0)
+            .unwrap()
+            .is_empty());
 
         store
             .set_run_state(&run_id, RunState::Succeeded, None)
@@ -859,6 +1075,75 @@ mod tests {
         let nodes = store.node_runs(&run_id).unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].state, NodeState::Succeeded);
+    }
+
+    #[test]
+    fn artifact_trash_is_atomic_and_not_limited_to_the_loaded_page() {
+        let store = Store::open_in_memory().unwrap();
+        let run: OpaqueId = "run_many".parse().unwrap();
+        store.conn.execute(
+            "INSERT INTO runs (run_id,workflow_id,workflow_revision,state,created_at,updated_at)
+             VALUES ('run_many','wf_test',1,'succeeded','2026-01-01','2026-01-01')",
+            [],
+        ).unwrap();
+        for seq in 1..=52 {
+            let kind = if seq == 1 {
+                EventType::RunCreated
+            } else {
+                EventType::NodeArtifact
+            };
+            store
+                .append_event(&Envelope::new(
+                    run.clone(),
+                    seq,
+                    format!("evt_{seq}").parse().unwrap(),
+                    now_rfc3339(),
+                    kind,
+                    serde_json::json!({"asset_id":"shared"}),
+                ))
+                .unwrap();
+        }
+        let file = |seq| ArtifactTarget::File {
+            workflow_id: "wf_test".into(),
+            run_id: "run_many".into(),
+            seq,
+        };
+        let folder = |id: &str| ArtifactTarget::Run {
+            workflow_id: id.into(),
+            run_id: "run_many".into(),
+        };
+        let page = |trash| store.artifact_page("wf_test", None, 40, 0, trash).unwrap();
+        assert!(store.set_artifact_trash(&[file(2), file(1)], true).is_err());
+        assert!(store
+            .set_artifact_trash(&[file(2), folder("wrong")], true)
+            .is_err());
+        assert!(page(true).is_empty());
+        assert_eq!(
+            store
+                .set_artifact_trash(&[file(52), folder("wf_test")], true)
+                .unwrap(),
+            51
+        );
+        assert!(page(false).is_empty());
+        assert_eq!(page(true).len(), 40);
+        assert_eq!(
+            store
+                .artifact_page("wf_test", None, 40, 40, true)
+                .unwrap()
+                .len(),
+            11
+        );
+        assert_eq!(store.event_count("run_many").unwrap(), 52);
+        assert!(store.artifact_event("run_many", 2).unwrap().is_some());
+        assert_eq!(store.set_artifact_trash(&[file(2)], false).unwrap(), 1);
+        assert_eq!(page(false)[0].seq, 2);
+        assert_eq!(
+            store
+                .set_artifact_trash(&[folder("wf_test")], false)
+                .unwrap(),
+            50
+        );
+        assert!(page(true).is_empty());
     }
 
     #[test]

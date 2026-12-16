@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost https://ipc.localhost; form-action 'none'; base-uri 'none'">
+  <title>Kemo Flow Heavy · 首次设置</title>
+  <link rel="stylesheet" href="setup.css">
+  <script src="setup.js" defer></script>
+</head>
+<body>
+  <main>
+    <header><img src="kemo-flow-heavy.ico" width="34" height="34" alt="">Kemo Flow <span>Heavy</span></header>
+    <h1>设置工作台</h1>
+    <p>工作流、运行记录和产出文件保存在这台电脑上。</p>
+    <form id="setup" autocomplete="off">
+      <fieldset id="fields" disabled>
+        <div id="gateway">
+          <label for="url">Kemo 网关地址</label>
+          <input id="url" type="url" spellcheck="false" required placeholder="http://127.0.0.1:8531">
+          <label for="key">API 密钥</label>
+          <input id="key" type="password" autocomplete="new-password" required maxlength="4096" placeholder="输入网关密钥">
+          <small>由 Windows 加密保存，仅用于此网关。</small>
+        </div>
+        <label for="directory">数据保存位置</label>
+        <input id="directory" spellcheck="false" required>
+        <label id="mode" hidden><input type="checkbox" id="local"> 使用本机开发模式（关闭网关独占校验）</label>
+        <p id="warning" hidden>仅限可信的本机工作流。此模式不强制通过官方网关运行，后续可在设置中连接模型。</p>
+        <output id="result" role="status" aria-live="polite"></output>
+        <footer><button id="test" type="button">测试连接</button><button id="start" type="submit">进入工作台 →</button></footer>
+      </fieldset>
+    </form>
+  </main>
+</body>
+</html>

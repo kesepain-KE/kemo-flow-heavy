@@ -1,5 +1,6 @@
 // Phase 1 人工交互端到端验证：创建工作流 → 运行 → 挂起 → 决策 → 产物。
-const BASE = 'http://127.0.0.1:8790/api'
+import { base as hostBase } from './support/base.mjs'
+const BASE = hostBase + '/api'
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function api(path, options = {}) {

@@ -1,46 +1,24 @@
-# 构建 KEMO-FLOW-HEAVY Windows 安装器（Tauri 2 + NSIS）
-#
-# 用法：
-#   pwsh -File tools/build-desktop.ps1              # 构建 Studio + 安装器
-#   pwsh -File tools/build-desktop.ps1 -SkipStudio  # 仅重建桌面端（Studio 产物已就绪）
-#
-# 前置：Node.js/pnpm、Rust MSVC 工具链；首次构建需联网（npm 源 + Tauri CLI 下载 NSIS）。
-param(
-  [switch]$SkipStudio,
-  [string]$Bundles = "nsis"
-)
-
-$ErrorActionPreference = "Stop"
+#Requires -Version 7.4
+# 统一入口：准备白名单资源和内置网关信任锚，再生成 Windows 安装包和完整便携包。
+param([switch]$SkipStudio)
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
 $root = Split-Path -Parent $PSScriptRoot
+$oldDigest = $env:KEMO_BUNDLED_GATEWAY_SHA256
 Push-Location $root
 try {
-  if (-not $SkipStudio) {
-    Write-Host "[build-desktop] 构建 Studio 前端 → apps/studio/dist"
-    pnpm --filter "@kemo/studio" build
-    if ($LASTEXITCODE -ne 0) { throw "Studio 构建失败（exit $LASTEXITCODE）" }
-  }
-
-  Write-Host "[build-desktop] 构建 Tauri 桌面端与 NSIS 安装器"
-  Push-Location (Join-Path $root "apps/desktop")
+  if (!$IsWindows) { throw '桌面打包需要 Windows x64' }
+  if (!$SkipStudio) { pnpm build }
+  cargo build --locked --release -p kemo-cli
+  $stage = node tools/distribute.mjs desktop-stage | ConvertFrom-Json
+  if (!$stage.config -or $stage.digest -notmatch '^[0-9a-f]{64}$') { throw '桌面资源准备失败' }
+  $env:KEMO_BUNDLED_GATEWAY_SHA256 = $stage.digest
+  Push-Location apps/desktop
   try {
-    pnpm dlx "@tauri-apps/cli@2" build --bundles $Bundles
-    if ($LASTEXITCODE -ne 0) { throw "Tauri 构建失败（exit $LASTEXITCODE）" }
-  } finally {
-    Pop-Location
-  }
-
-  $bundleDir = Join-Path $root "apps/desktop/target/release/bundle/nsis"
-  $installer = Get-ChildItem $bundleDir -Filter "*-setup.exe" -ErrorAction SilentlyContinue |
-    Sort-Object LastWriteTime -Descending | Select-Object -First 1
-  Write-Host "[build-desktop] 完成"
-  Write-Host "  便携版：apps/desktop/target/release/kemo-desktop.exe"
-  if ($installer) {
-    Write-Host "  安装器：$($installer.FullName)"
-    Write-Host "  大小：  $([math]::Round($installer.Length / 1MB, 2)) MB"
-  } else {
-    Write-Host "  安装器：未找到（检查上面的 Tauri 输出）"
-    exit 1
-  }
+    pnpm dlx @tauri-apps/cli@2.13.1 build --ci --bundles nsis --config $stage.config '--' --locked
+  } finally { Pop-Location }
+  node tools/distribute.mjs desktop-finish $stage.dir
 } finally {
+  $env:KEMO_BUNDLED_GATEWAY_SHA256 = $oldDigest
   Pop-Location
 }

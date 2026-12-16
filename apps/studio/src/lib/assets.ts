@@ -1,10 +1,12 @@
-import type { RuntimeEvent } from '@kemo/client'
+import { KemoClient, type RuntimeEvent } from '@kemo/client'
 
 /** 从 node.artifact 事件解析资产引用。 */
 export interface ArtifactInfo {
   assetId: string
+  event: Pick<RuntimeEvent, 'run_id' | 'seq'>
   mimeType?: string
   fileName?: string
+  displayName?: string
   sizeBytes?: number
   portId?: string
 }
@@ -25,19 +27,18 @@ export function artifactFromEvent(event: RuntimeEvent): ArtifactInfo | null {
   }
   return {
     assetId,
+    event: { run_id: event.run_id, seq: event.seq },
     mimeType: typeof payload.mime_type === 'string' ? payload.mime_type : undefined,
     fileName: typeof payload.file_name === 'string' ? payload.file_name : undefined,
+    displayName: payload.file_name === 'kemo-flow-report.md'
+      ? '文本报告 (' + new Date(event.ts).toLocaleString('sv-SE', { hour12: false }).replaceAll(':', '-') + ').md' : undefined,
     sizeBytes: typeof payload.size_bytes === 'number' ? payload.size_bytes : undefined,
     portId: typeof payload.port_id === 'string' ? payload.port_id : undefined,
   }
 }
 
-/** 资产内容 URL（同源 /api，宿主静态托管与 Vite 代理都适用）。 */
+const client = new KemoClient()
+
 export function assetContentUrl(artifact: ArtifactInfo, download = false): string {
-  const query = new URLSearchParams()
-  if (artifact.mimeType) query.set('mime', artifact.mimeType)
-  if (artifact.fileName) query.set('file_name', artifact.fileName)
-  if (download) query.set('download', '1')
-  const suffix = query.toString() ? `?${query.toString()}` : ''
-  return `/api/assets/${encodeURIComponent(artifact.assetId)}/content${suffix}`
+  return client.assetUrl(artifact.assetId, { event: artifact.event, download })
 }

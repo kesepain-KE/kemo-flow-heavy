@@ -1,20 +1,11 @@
 // Phase 1 检查点恢复的 Studio UI 冒烟：
 // 加载夹具工作流 → 运行成功 → 打开运行历史 → 出现「恢复」按钮 → 点击 → 新 run 成功。
-// 运行前提：宿主 serve 已在 http://127.0.0.1:8790 启动，且 apps/studio/dist 已构建。
 import fs from 'node:fs'
 import path from 'node:path'
 import puppeteer from 'puppeteer-core'
+import { executablePath } from './support/browser.mjs'
 
-const BASE = process.env.KEMO_E2E_BASE ?? 'http://127.0.0.1:8790'
-const EDGE_CANDIDATES = [
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-]
-const executablePath = EDGE_CANDIDATES.find((candidate) => fs.existsSync(candidate))
-if (!executablePath) {
-  console.error('找不到 Edge/Chrome 可执行文件')
-  process.exit(2)
-}
+import { base as BASE } from './support/base.mjs'
 const outDir = path.join(import.meta.dirname, 'out')
 fs.mkdirSync(outDir, { recursive: true })
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -70,14 +61,14 @@ try {
   await page.goto(BASE, { waitUntil: 'networkidle2' })
   await page.waitForSelector('.react-flow__node', { timeout: 20000 })
   await page.waitForFunction(
-    (id) => document.querySelector('select[aria-label="选择工作流"]')?.value === id,
+    (id) => document.querySelector('.editor-tabs [aria-selected="true"]')?.dataset.workflowId === id,
     { timeout: 15000 },
     workflow.id,
   )
   check('加载检查点夹具工作流', true)
 
   const runState = () =>
-    page.$eval('.header-actions .status-pill', (element) => element.textContent?.trim() ?? '').catch(() => '')
+    page.$eval('.header .status-pill', (element) => element.textContent?.trim() ?? '').catch(() => '')
   await page.evaluate(() => {
     const button = [...document.querySelectorAll('.header-actions button')].find(
       (candidate) => candidate.textContent?.trim() === '运行',
@@ -85,10 +76,10 @@ try {
     button?.click()
   })
   await page.waitForFunction(
-    () => document.querySelector('.header-actions .status-pill')?.textContent?.trim() === 'succeeded',
+    () => document.querySelector('.header .status-pill')?.textContent?.trim() === 'succeeded',
     { timeout: 30000 },
   )
-  const firstRunId = await page.$eval('.console-head .tab-badge', (element) => element.textContent?.trim() ?? '')
+  const firstRunId = await page.$eval('.header .tab-badge', (element) => element.textContent?.trim() ?? '')
   check('首次运行成功', true, firstRunId)
 
   await page.evaluate(() => {
@@ -107,7 +98,7 @@ try {
   )
   const secondRunId = await page.waitForFunction(
     (previous) => {
-      const text = document.querySelector('.console-head .tab-badge')?.textContent?.trim() ?? ''
+      const text = document.querySelector('.header .tab-badge')?.textContent?.trim() ?? ''
       return text && text !== previous ? text : false
     },
     { timeout: 15000 },
@@ -115,7 +106,7 @@ try {
   )
   check('点击恢复创建新 run', true, secondRunId ? String(secondRunId) : '')
   await page.waitForFunction(
-    () => document.querySelector('.header-actions .status-pill')?.textContent?.trim() === 'succeeded',
+    () => document.querySelector('.header .status-pill')?.textContent?.trim() === 'succeeded',
     { timeout: 30000 },
   )
   check('恢复后的 run 成功（已完成节点不重跑）', true)

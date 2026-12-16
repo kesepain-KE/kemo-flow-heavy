@@ -120,7 +120,12 @@
           "additionalProperties": false,
           "properties": {
             "type": { "const": "agent_runtime" },
-            "runtime": { "$ref": "./common.schema.json#/$defs/QualifiedRef" }
+            "runtime": { "$ref": "./common.schema.json#/$defs/QualifiedRef" },
+            "runtime_choices": {
+              "type": "object", "minProperties": 1, "maxProperties": 64,
+              "propertyNames": { "type": "string", "minLength": 1, "maxLength": 80 },
+              "additionalProperties": { "$ref": "./common.schema.json#/$defs/QualifiedRef" }
+            }
           }
         },
         {

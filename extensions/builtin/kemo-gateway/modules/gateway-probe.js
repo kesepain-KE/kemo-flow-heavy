@@ -6,17 +6,10 @@
  * 直接调用注册包内的 Kemo Protocol 工具列出网关模型目录；
  * 输出契约要求一个 object 端口 result。
  */
-const { discoverModels, normalizeBaseUrl } = require('../lib/kemo-gateway-http')
+const { discoverModels, gatewayConnection } = require('../lib/kemo-gateway-http')
 
 module.exports = async function gatewayProbe({ config = {}, context = {}, log }) {
-  const baseUrl = normalizeBaseUrl(config.base_url)
-  if (!baseUrl) throw new Error('缺少 base_url（Kemo Gateway 地址）')
-  const secrets = context && typeof context.secrets === 'object' && context.secrets ? context.secrets : {}
-  const apiKey =
-    (typeof config.api_key === 'string' && config.api_key) ||
-    secrets.KEMO_GATEWAY_API_KEY ||
-    secrets.KEMO_MODEL_API_KEY ||
-    ''
+  const { baseUrl, apiKey } = gatewayConnection(context, config)
   log('info', `探活 Kemo Gateway ${baseUrl}`)
   const discovery = await discoverModels({
     base_url: baseUrl,

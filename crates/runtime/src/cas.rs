@@ -42,6 +42,12 @@ pub struct ContentStore {
     root: PathBuf,
 }
 
+#[derive(Default)]
+pub(crate) struct StagedInputs {
+    pub assets: BTreeMap<String, MaterializedAsset>,
+    files: Vec<tempfile::TempPath>,
+}
+
 impl ContentStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
@@ -63,6 +69,10 @@ impl ContentStore {
     pub fn digest(bytes: &[u8]) -> String {
         let mut hasher = Sha256::new();
         hasher.update(bytes);
+        Self::digest_hex(hasher)
+    }
+
+    fn digest_hex(hasher: Sha256) -> String {
         hasher
             .finalize()
             .iter()
@@ -183,6 +193,68 @@ impl ContentStore {
 
     pub fn asset_id(sha256: &str) -> Result<String> {
         Self::hash_to_id(sha256)
+    }
+
+    /// 仅物化连到当前节点的文件；临时副本与 CAS 隔离，生命周期由调用方持有。
+    pub(crate) fn stage_inputs(
+        &self,
+        inputs: &BTreeMap<String, Vec<DataValue>>,
+        temp_dir: &Path,
+    ) -> Result<StagedInputs> {
+        let mut staged = StagedInputs::default();
+        for input in inputs
+            .values()
+            .flatten()
+            .filter(|v| v.data_type == DataType::File)
+        {
+            let Some(value) = input.value.as_ref().filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let asset: AssetRef =
+                serde_json::from_value(value.clone()).map_err(RuntimeError::Json)?;
+            let digest = asset
+                .asset_id
+                .strip_prefix(SHA256_PREFIX)
+                .filter(|s| Self::valid_digest(s))
+                .ok_or_else(|| RuntimeError::Cas("文件输入的资产 ID 不合法".into()))?;
+            if staged.assets.contains_key(&asset.asset_id) {
+                continue;
+            }
+            let source = self.blob_path(digest)?;
+            let dir = std::path::absolute(temp_dir).map_err(|e| RuntimeError::io(temp_dir, e))?;
+            let mut copy =
+                tempfile::NamedTempFile::new_in(&dir).map_err(|e| RuntimeError::io(&dir, e))?;
+            let mut reader = fs::File::open(&source).map_err(|e| RuntimeError::io(&source, e))?;
+            let mut hash = Sha256::new();
+            let mut buffer = [0; 8192];
+            let mut size = 0;
+            loop {
+                let n = reader
+                    .read(&mut buffer)
+                    .map_err(|e| RuntimeError::io(&source, e))?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buffer[..n]);
+                std::io::Write::write_all(&mut copy, &buffer[..n])
+                    .map_err(|e| RuntimeError::io(copy.path(), e))?;
+                size += n as u64;
+            }
+            if Self::digest_hex(hash) != digest {
+                return Err(RuntimeError::Cas("文件输入的资产摘要不匹配".into()));
+            }
+            staged.assets.insert(
+                asset.asset_id.clone(),
+                MaterializedAsset {
+                    path: copy.path().to_string_lossy().into_owned(),
+                    sha256: Some(digest.into()),
+                    mime_type: asset.mime_type,
+                    size_bytes: Some(size),
+                },
+            );
+            staged.files.push(copy.into_temp_path());
+        }
+        Ok(staged)
     }
 
     /// 把执行器声明的暂存文件导入 CAS，返回资产引用。
@@ -416,6 +488,35 @@ mod tests {
                 .unwrap(),
             "资产内容".as_bytes()
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn file_inputs_are_verified_isolated_and_scoped() {
+        let (store, root) = store();
+        let blob = store.write_bytes(b"word").unwrap();
+        let id = ContentStore::asset_id(&blob.sha256).unwrap();
+        let input = DataValue {
+            data_type: DataType::File,
+            custom_type: None,
+            dimension: kemo_contracts::data::Dimension::Single,
+            value: Some(
+                serde_json::json!({"asset_id": id, "file_name": "../outside", "size_bytes": 1}),
+            ),
+        };
+        let inputs = BTreeMap::from([("source".into(), vec![input.clone(), input])]);
+        let staged = store.stage_inputs(&inputs, &root).unwrap();
+        assert_eq!(staged.assets.len(), 1);
+        assert_eq!(staged.assets[&id].size_bytes, Some(4));
+        let copy = PathBuf::from(&staged.assets[&id].path);
+        assert_eq!(copy.parent(), Some(root.as_path()));
+        assert_eq!(fs::read(&copy).unwrap(), b"word");
+        fs::write(&copy, b"changed").unwrap();
+        assert_eq!(store.read_verified(&blob.sha256).unwrap(), b"word");
+        drop(staged);
+        assert!(!copy.exists());
+        fs::write(store.blob_path(&blob.sha256).unwrap(), b"tampered").unwrap();
+        assert!(store.stage_inputs(&inputs, &root).is_err());
         let _ = fs::remove_dir_all(root);
     }
 

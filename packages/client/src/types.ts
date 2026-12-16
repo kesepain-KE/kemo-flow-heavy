@@ -80,7 +80,7 @@ export interface ModuleInfo {
   ref: string
   package: string
   version: string
-  display: { name: string; description?: string; icon?: string; category?: string }
+  display: PackageInfo['display']
   module_type: string
   inputs: PortDefinition[]
   outputs: PortDefinition[]
@@ -109,8 +109,12 @@ export interface PackageInfo {
   contributions?: Array<{ kind: string; id: string; display?: { name: string } }>
 }
 
-export interface MarketPlan {
-  install: { id: string; package_id: string; version: string; permissions: string[] }[]
+export interface PackageUpload {
+  files: { path: string; base64: string }[]
+}
+
+export interface PackagePlan {
+  install: { package_id: string; name: string; version: string; permissions: string[]; sha256: string }[]
   satisfied: string[]
   optional: string[]
 }
@@ -197,6 +201,7 @@ export interface ModelCatalog {
     protocol_version: string
     package: string
     official_package_verified: boolean
+    supports_run_keys?: boolean
     catalog?: Record<string, unknown>
     catalog_metrics?: Record<string, unknown>
     policy?: Record<string, unknown>
@@ -259,6 +264,32 @@ export interface WorkflowSummary {
   node_count?: number
 }
 
+export interface ResourceEntry {
+  id: string
+  name: string
+  folder: boolean
+  parent_id: string | null
+  trash_root: string | null
+  deleted_at: string | null
+  created_at: string
+  updated_at: string
+  revision: number
+  node_count: number
+  edge_count: number
+}
+
+export type BundleItem = { parent: number | null } & (
+  | { kind: 'folder'; name: string }
+  | { kind: 'workflow'; document: WorkflowDocument }
+)
+export type ResourceEdit =
+  | { action: 'folder'; name: string; parent: string | null }
+  | { action: 'rename'; id: string; name: string }
+  | { action: 'move' | 'copy' | 'restore_to'; ids: string[]; parent: string | null }
+  | { action: 'import'; items: BundleItem[]; parent: string | null }
+  | { action: 'trash' | 'purge'; ids: string[]; expected: string[] }
+  | { action: 'restore'; ids: string[] }
+
 export type RunState =
   | 'created'
   | 'running'
@@ -270,7 +301,15 @@ export type RunState =
   | 'cancelled'
   | 'interrupted'
 
+export interface Recovery {
+  parent_id: string
+  workflow_id: string
+  child_id: string | null
+  reason: string | null
+}
+
 export interface RunRecord {
+  recovery?: Recovery | null
   run_id: string
   workflow_id: string
   workflow_revision: number
@@ -380,40 +419,19 @@ export interface InteractionEnvelope {
   default_decision?: Record<string, unknown>
 }
 
-/** 扩展市场条目（`GET /api/market`）。 */
-export interface MarketEntry {
-  id: string
+export interface PackageInstallResult {
+  installed: boolean
   package_id: string
   version: string
-  display: PackageInfo['display']
-  description?: string | null
-  publisher?: string | null
-  permissions?: string[] | null
-  tags?: string[] | null
-  verified?: boolean
-  installed: boolean
-  installed_version?: string | null
-  source?: string | null
-  trust?: string | null
-}
-
-export interface MarketListing {
-  catalog_path: string
-  entries: MarketEntry[]
-}
-
-export interface MarketInstallResult {
-  installed: boolean
-  entry_id: string
-  package_id: string
-  version: string
-  path: string
+  root: string
+  plan: PackagePlan
   extensions: ExtensionSnapshot
 }
 
-export interface MarketUninstallResult {
+export interface PackageUninstallResult {
   uninstalled: boolean
   package_id: string
   removed_path: string
+  recovery_path: string
   extensions: ExtensionSnapshot
 }

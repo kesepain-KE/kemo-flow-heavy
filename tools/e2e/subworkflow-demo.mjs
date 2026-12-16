@@ -1,10 +1,9 @@
 // KEMO-FLOW-HEAVY Phase 2 子工作流演示：
 // 内置 text_pipeline（注册的子工作流模块）→ 运行 → 校验嵌套执行与产物；
 // 再验证缺少输入绑定时静态校验失败；最后删除夹具。
-// 运行前提：宿主 serve 已在 http://127.0.0.1:8790 启动（自带 text-tools 注册包）。
 import process from 'node:process'
 
-const BASE = process.env.KEMO_E2E_BASE ?? 'http://127.0.0.1:8790'
+import { base as BASE } from './support/base.mjs'
 
 const api = async (method, path, body) => {
   const response = await fetch(`${BASE}/api${path}`, {

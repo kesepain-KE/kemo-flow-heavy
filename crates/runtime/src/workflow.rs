@@ -25,6 +25,10 @@ pub const MAX_NODES: usize = 512;
 pub const MAX_EDGES: usize = 4096;
 /// 单条回环边的最大迭代次数上限（熔断预算）。
 pub const MAX_LOOP_ITERATIONS: u32 = 20;
+pub(crate) fn text_tool(module: &QualifiedRef, id: &str) -> bool {
+    module.package.as_str() == "kemo.builtin.text-tools" && module.contribution.as_str() == id
+}
+
 /// 回环未声明 max_iterations 时的默认预算。
 pub const DEFAULT_LOOP_ITERATIONS: u32 = 3;
 
@@ -164,11 +168,25 @@ pub struct ResolvedModule {
     pub implementation: Option<Implementation>,
 }
 
+/// 只随本次解析结果传递，不进入工作流文档、调试输出或子工作流。
+#[derive(Clone)]
+pub struct RunGatewayKey {
+    pub origin: String,
+    pub api_key: String,
+}
+
+impl std::fmt::Debug for RunGatewayKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
 /// 已解析节点。
 #[derive(Debug, Clone)]
 pub struct ResolvedNode {
     pub definition: WorkflowNode,
     pub module: ResolvedModule,
+    pub gateway_key: Option<RunGatewayKey>,
 }
 
 /// 已解析的控制边：`source_port` 为控制信号名，`label` 为分支键。
@@ -357,11 +375,29 @@ pub fn resolve_with_options(
             errors.push(format!("节点 {} 的 config 必须是 JSON object", node.id));
             continue;
         }
+        if text_tool(&module_ref, "loop_counter") {
+            let bound =
+                |key: &str, default| node.config.get(key).map_or(Some(default), Value::as_u64);
+            if !matches!((bound("start",3), bound("end",5)), (Some(a),Some(b)) if a>=1 && a<=b && b<=u64::from(MAX_LOOP_ITERATIONS))
+            {
+                errors.push(format!(
+                    "节点 {}：循环分流要求 1 ≤ 起始轮次 ≤ 截止轮次 ≤ {MAX_LOOP_ITERATIONS}",
+                    node.id
+                ));
+            }
+        }
+        if let Some(imp) = &entry.meta.implementation {
+            if let Err(message) = imp.selected_runtime(&node.config) {
+                errors.push(format!("节点 {}：{message}", node.id));
+                continue;
+            }
+        }
         nodes.insert(
             node.id.clone(),
             ResolvedNode {
                 definition: node.clone(),
                 module: resolve_module(entry),
+                gateway_key: None,
             },
         );
     }
@@ -527,6 +563,28 @@ pub fn resolve_with_options(
                 ));
                 continue;
             }
+            if text_tool(&source.module.reference, "loop_counter") {
+                let branch = edge.label.as_deref();
+                if !matches!(branch, Some("A" | "B" | "C"))
+                    || (branch == Some("C") && edge.loop_policy.is_some())
+                {
+                    errors.push(format!(
+                        "边 {}：循环分流需指定 A、B 或 C，C 只能作为出口",
+                        edge.id
+                    ));
+                    continue;
+                }
+                if document.edges.iter().any(|other| {
+                    other.id != edge.id
+                        && other.kind == "control"
+                        && other.source_node == edge.source_node
+                        && other.label == edge.label
+                        && (other.loop_policy.is_some() || edge.loop_policy.is_some())
+                }) {
+                    errors.push(format!("边 {}：同一分支回环时只能有一个目标", edge.id));
+                    continue;
+                }
+            }
             if let Some(policy) = &edge.loop_policy {
                 if !(1..=MAX_LOOP_ITERATIONS).contains(&policy.max_iterations) {
                     errors.push(format!(
@@ -644,6 +702,13 @@ pub fn resolve_with_options(
             .entry(edge.source_node.clone())
             .or_default()
             .push(edge.target_node.clone());
+    }
+
+    for (id, node) in &mut nodes {
+        let edges = outgoing.get(id).map(Vec::as_slice).unwrap_or_default();
+        if let Err(message) = crate::gateway_policy::resolve_agent_delivery(node, edges) {
+            errors.push(format!("节点 {id}：{message}"));
+        }
     }
 
     // 3) 必填输入检查（Phase 0 无字面量绑定，必须有入边）；配置输入按 config 边检查。
@@ -1015,6 +1080,53 @@ mod tests {
             format!("{error}").contains("max_parallel"),
             "意外错误：{error}"
         );
+    }
+
+    #[test]
+    fn agent_delivery_checks_legacy_and_explicit_modes_without_mutating_the_registry() {
+        let registry = Registry::load_roots(&[crate::discovery::ExtensionRoot {
+            path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions/builtin"),
+            source: ExtensionSource::Builtin,
+        }]);
+        let agent = "kemo.builtin.kemo-gateway/gateway_agent";
+        let graph = |config: Value, port: &str| {
+            let mut producer = node_with("producer", agent);
+            producer.config = config;
+            let mut edges = vec![];
+            if !port.is_empty() {
+                edges.push(serde_json::from_value(serde_json::json!({
+                    "id": "delivery", "source": "producer", "source_port": port,
+                    "target": "consumer", "target_port": if port == "files" { "sources" } else { "source" }
+                })).unwrap());
+            }
+            resolve_with_options(
+                doc(vec![producer, node_with("consumer", agent)], edges),
+                &registry,
+                ResolveOptions {
+                    allow_unbound_required_inputs: true,
+                },
+            )
+        };
+        let named = graph(serde_json::json!({"output_file":"调研"}), "file").unwrap();
+        assert!(
+            named.nodes["producer"]
+                .module
+                .contract
+                .output("file")
+                .unwrap()
+                .required
+        );
+        let auto = serde_json::json!({"delivery":"auto","output_file":"旧名称"});
+        assert!(graph(auto.clone(), "file").is_err());
+        assert!(graph(serde_json::json!({"delivery":"text"}), "files").is_err());
+        assert!(graph(serde_json::json!({}), "file").is_err());
+        assert!(graph(serde_json::json!({"delivery":"named"}), "").is_err());
+        for port in ["files", ""] {
+            let run = graph(auto.clone(), port).unwrap();
+            let contract = &run.nodes["producer"].module.contract;
+            assert_eq!(contract.output("files").unwrap().required, !port.is_empty());
+            assert!(!contract.output("file").unwrap().required);
+        }
     }
 
     #[test]

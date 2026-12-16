@@ -6,6 +6,7 @@
 
 pub mod cache;
 pub mod cas;
+pub mod config;
 pub mod discovery;
 pub mod engine;
 pub mod error;
@@ -17,10 +18,20 @@ pub mod registry;
 pub mod scheduler;
 pub mod workflow;
 
+pub use config::{AppConfig, ConfigError, ConfigSource};
 pub use error::{Result, RuntimeError};
 pub use gateway_policy::{GatewayPolicyConfig, GatewayPolicyError};
 
 use std::path::{Path, PathBuf};
+
+/// 传给解释器的脚本入口使用普通绝对路径。
+/// Windows canonicalize 返回的 `\\?\` 前缀会被部分 Node 入口误解析为 UNC。
+pub fn interpreter_entry_path(entry: &Path) -> String {
+    let path = entry.to_string_lossy();
+    path.strip_prefix(r"\\?\")
+        .unwrap_or(path.as_ref())
+        .to_owned()
+}
 
 /// 框架版本（由 workspace 统一）。
 pub const FRAMEWORK_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -34,33 +45,46 @@ pub struct RuntimePaths {
     pub repo_root: PathBuf,
     /// 应用数据目录。
     pub data_dir: PathBuf,
-    /// 开发态扩展路径（来自 `KEMO_EXTENSION_PATHS`，`;`/`:` 分隔）。
+    /// 开发态扩展路径。
     pub dev_extension_paths: Vec<PathBuf>,
 }
 
 impl RuntimePaths {
     pub fn new(repo_root: impl AsRef<Path>, data_dir: impl AsRef<Path>) -> Self {
-        // 路径统一为绝对路径：执行器进程的 cwd / 输出目录都基于这里，相对路径会在子进程
-        // 与宿主进程之间产生不同的解析结果（例如 report 写到了包目录下）。
-        let repo_root = std::fs::canonicalize(repo_root.as_ref())
-            .unwrap_or_else(|_| repo_root.as_ref().to_path_buf());
-        let data_dir_input = data_dir.as_ref();
-        let _ = std::fs::create_dir_all(data_dir_input);
-        let data_dir =
-            std::fs::canonicalize(data_dir_input).unwrap_or_else(|_| data_dir_input.to_path_buf());
-        let dev_extension_paths = std::env::var("KEMO_EXTENSION_PATHS")
-            .ok()
-            .map(|raw| {
-                raw.split(if cfg!(windows) { ';' } else { ':' })
-                    .map(str::trim)
-                    .filter(|part| !part.is_empty())
-                    .map(PathBuf::from)
+        let _ = std::fs::create_dir_all(data_dir.as_ref());
+        let root = repo_root.as_ref();
+        let paths = std::env::var_os("KEMO_EXTENSION_PATHS")
+            .map(|v| {
+                std::env::split_paths(&v)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| root.join(p))
                     .collect()
             })
             .unwrap_or_default();
+        Self::build(root, data_dir.as_ref(), paths)
+    }
+
+    pub fn from_config(repo_root: impl AsRef<Path>, config: &AppConfig) -> Self {
+        Self::build(
+            repo_root.as_ref(),
+            &config.server.data_dir,
+            config.runtime.extension_paths.clone(),
+        )
+    }
+
+    pub fn for_desktop(config: &AppConfig) -> Self {
+        Self::build(
+            &config.repo_root,
+            &config.desktop.data_dir,
+            config.runtime.extension_paths.clone(),
+        )
+    }
+
+    fn build(root: &Path, data: &Path, dev_extension_paths: Vec<PathBuf>) -> Self {
+        // 执行器的 cwd 不同于宿主，所有数据路径都必须是绝对路径。
         Self {
-            repo_root,
-            data_dir,
+            repo_root: std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned()),
+            data_dir: std::fs::canonicalize(data).unwrap_or_else(|_| data.to_owned()),
             dev_extension_paths,
         }
     }

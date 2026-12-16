@@ -2,8 +2,8 @@
 // 1) 同一次运行内的相邻节点复用同一个执行器进程（pid 相同、executions 递增）；
 // 2) 紧密衔接的第二次运行复用同一进程；
 // 3) 空闲超过 KEMO_RESIDENT_IDLE_SECS 后自动丢弃旧进程并重建（pid 变化、executions 归 1）。
-// 运行前提：宿主 serve 已在 8790 启动，且设置了较短的 KEMO_RESIDENT_IDLE_SECS（建议 5）。
-const BASE = 'http://127.0.0.1:8790/api'
+import { base as hostBase } from './support/base.mjs'
+const BASE = hostBase + '/api'
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function api(method, path, body) {

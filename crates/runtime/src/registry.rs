@@ -150,6 +150,20 @@ impl Registry {
         Ok(registry)
     }
 
+    /// 按统一配置初始化；所有入口都在官方包校验失败时报告配置位置。
+    pub fn from_config(paths: &RuntimePaths, config: &crate::AppConfig) -> Result<Self> {
+        let policy = config
+            .policy()
+            .map_err(|e| RuntimeError::Engine(e.to_string()))?;
+        Self::build(paths, &policy).map_err(|e| {
+            RuntimeError::Engine(format!(
+                "{}: gateway.package_sha256 ({:?})：{e}",
+                config.config_file.display(),
+                config.sources["gateway.package_sha256"]
+            ))
+        })
+    }
+
     pub fn from_env(paths: &RuntimePaths) -> Result<Self> {
         let policy = GatewayPolicyConfig::load_from_env()
             .map_err(|error| RuntimeError::Engine(error.to_string()))?;
@@ -511,6 +525,14 @@ impl Registry {
 
     /// 将模块解析为可执行的执行器计划。
     pub fn resolve_execution(&self, module_ref: &QualifiedRef) -> Result<ResolvedExecution> {
+        self.resolve_configured_execution(module_ref, &Value::Null)
+    }
+
+    pub(crate) fn resolve_configured_execution(
+        &self,
+        module_ref: &QualifiedRef,
+        config: &Value,
+    ) -> Result<ResolvedExecution> {
         let module = self
             .module(module_ref)
             .ok_or_else(|| RuntimeError::not_found(format!("模块 {module_ref}")))?;
@@ -620,7 +642,8 @@ impl Registry {
                 })
             }
             "agent_runtime" => {
-                let runtime_ref = implementation.runtime.as_ref().ok_or_else(|| {
+                let runtime_ref = implementation.selected_runtime(config)
+                    .map_err(|msg| RuntimeError::Executor(msg.into()))?.ok_or_else(|| {
                     RuntimeError::Executor(format!(
                         "模块 {module_ref} 的 agent_runtime 实现缺少 runtime 引用"
                     ))
@@ -755,7 +778,11 @@ impl Registry {
     /// Phase 0 权限裁决：执行器所在包必须显式声明所需权限。
     ///
     /// 声明只是前置条件，宿主仍可在后续阶段叠加信任策略（来源、安装确认等）。
-    fn require_permission(&self, package_id: &PackageId, permission: &str) -> Result<()> {
+    pub(crate) fn require_permission(
+        &self,
+        package_id: &PackageId,
+        permission: &str,
+    ) -> Result<()> {
         let package = self
             .packages
             .iter()
@@ -1150,6 +1177,37 @@ mod tests {
         assert!(registry
             .agent_runtime(&QualifiedRef::parse("test.agent/echo-runtime").expect("runtime ref"))
             .is_some());
+    }
+
+    #[test]
+    fn only_registered_agent_choices_can_override_the_default() {
+        let mut package = synthetic_agent_package();
+        let mut doc = serde_json::to_value(&package.manifest).unwrap();
+        let mut other = doc["contributions"][1].clone();
+        other["id"] = json!("other");
+        other["execution"]["entry"] = json!("runtime/other.js");
+        doc["contributions"].as_array_mut().unwrap().push(other);
+        doc["contributions"][2]["implementation"]["runtime_choices"] =
+            json!({"Echo": "test.agent/echo-runtime", "Other": "test.agent/other"});
+        package.manifest = PackageManifest::from_json_str(&doc.to_string()).unwrap();
+        let registry = Registry::from_packages(vec![package], Vec::new());
+        let name = QualifiedRef::parse("test.agent/agent-node").unwrap();
+        assert_eq!(
+            registry.resolve_execution(&name).unwrap().binding_entry,
+            "runtime/run.js"
+        );
+        assert_eq!(
+            registry
+                .resolve_configured_execution(&name, &json!({"agent":"Other"}))
+                .unwrap()
+                .binding_entry,
+            "runtime/other.js"
+        );
+        for value in [json!("test.agent/other"), json!("../run.js"), Value::Null] {
+            assert!(registry
+                .resolve_configured_execution(&name, &json!({"agent":value}))
+                .is_err());
+        }
     }
 
     fn synthetic_http_package(permissions: &str) -> PackageRecord {

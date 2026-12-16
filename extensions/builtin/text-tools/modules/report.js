@@ -19,7 +19,7 @@ function readText(inputs, port) {
  * 文本报告：把输入文本写成 Markdown 报告，作为 file 端口产物。
  * StagedFile 的 staged_file 必须相对 context.output_dir。
  */
-module.exports = async function report({ inputs, context, log }) {
+module.exports = async function report({ inputs, context, log, config = {} }) {
   const text = readText(inputs, 'text_in')
   const outputDir = context && context.output_dir
   if (!outputDir) {
@@ -42,6 +42,13 @@ module.exports = async function report({ inputs, context, log }) {
     '',
   ].join('\n')
 
+  const explicit = String(config.file_name ?? '').trim()
+  const source = String(inputs.source_name?.[0]?.value ?? '').trim()
+  const base = explicit ? explicit.replace(/\.md$/i, '') : path.parse(source).name
+  const stem = Array.from(base.replace(/[^\p{L}\p{N} _().·-]+/gu, '-').replace(/^[. ]+|[. ]+$/g, '')).slice(0, 48).join('') || '文本报告'
+  const date = new Date(now)
+  const stamp = new Date(date.getTime() - date.getTimezoneOffset() * 60000)
+    .toISOString().slice(0, 23).replace('T', ' ').replace(/[:.]/g, '-')
   const fileName = 'report.md'
   fs.writeFileSync(path.join(outputDir, fileName), content, 'utf8')
   if (typeof log === 'function') {
@@ -51,7 +58,7 @@ module.exports = async function report({ inputs, context, log }) {
   return {
     report: {
       staged_file: fileName,
-      file_name: 'kemo-flow-report.md',
+      file_name: stem + " (" + stamp + ").md",
       mime_type: 'text/markdown',
     },
   }

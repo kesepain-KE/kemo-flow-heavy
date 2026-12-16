@@ -21,5 +21,5 @@ else
   echo "[2/3] 复用已有 apps/studio/dist"
 fi
 
-echo "[3/3] 启动宿主： http://127.0.0.1:8790"
-exec cargo run -p kemo-cli -- serve --repo-root . --data-dir data-kemo --port 8790
+echo "[3/3] 启动宿主，访问地址见监听日志。"
+exec cargo run -p kemo-cli -- serve "$@"

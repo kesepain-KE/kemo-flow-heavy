@@ -2,22 +2,13 @@
 // 创建夹具工作流 → 选中扩展模块 → 验证 sandbox iframe 握手 → 在扩展面板里改配置 →
 // 保存后回读文档 → 运行成功 → 删除夹具；随后验证 page/dialog 挂载点与
 // 自定义面板提交 interaction_decision。
-// 运行前提：宿主 serve 已在 http://127.0.0.1:8790 启动，且 apps/studio/dist 已构建。
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import puppeteer from 'puppeteer-core'
+import { executablePath } from './support/browser.mjs'
 
-const BASE = process.env.KEMO_E2E_BASE ?? 'http://127.0.0.1:8790'
-const EDGE_CANDIDATES = [
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-]
-const executablePath = EDGE_CANDIDATES.find((candidate) => fs.existsSync(candidate))
-if (!executablePath) {
-  console.error('找不到 Edge/Chrome 可执行文件')
-  process.exit(2)
-}
+import { base as BASE } from './support/base.mjs'
 
 const outDir = path.join(import.meta.dirname, 'out')
 fs.mkdirSync(outDir, { recursive: true })
@@ -73,6 +64,13 @@ const clickButtonByText = async (page, text) => {
   if (!handle) return false
   await handle.click()
   return true
+}
+
+const openModuleTool = async (page, label) => {
+  await page.click('.workbench-settings')
+  await page.waitForSelector('.key-dialog[open] .module-tools summary', { visible: true })
+  await page.click('.module-tools summary')
+  return clickButtonByText(page, label)
 }
 
 const INITIAL_TEXT = 'Bridge 初始文本'
@@ -201,12 +199,15 @@ try {
   await wait(600)
 
   // 明确选中 UI Bridge 夹具（默认选中项可能被后创建的人工交互夹具抢占）。
-  const fixtureOptionValue = await page.evaluate((name) => {
-    const select = document.querySelector('select[aria-label="选择工作流"]')
-    return [...(select?.querySelectorAll('option') ?? [])].find((option) => (option.textContent ?? '').includes(name))?.value ?? ''
-  }, fixtureName)
-  if (fixtureOptionValue) await page.select('select[aria-label="选择工作流"]', fixtureOptionValue)
-  await wait(800)
+  const openWorkflow = async (id) => {
+    if (!(await page.$('.activity [aria-label="资源管理器"][aria-pressed=true]'))) {
+      await page.click('.activity [aria-label="资源管理器"]')
+    }
+    await page.click(`.file-entry[data-workflow-id="${id}"]`)
+    await page.waitForSelector(`.editor-tabs [aria-selected=true][data-workflow-id="${id}"]`)
+  }
+  await openWorkflow(workflowId)
+  await wait(600)
 
   const constantNode = (
     await page.evaluateHandle(() => {
@@ -217,6 +218,7 @@ try {
   check('找到文本常量节点', Boolean(constantNode))
   await constantNode?.click()
 
+  await page.click('.custom-fields > summary')
   const frameElement = await page.waitForSelector('.ui-bridge-frame', { timeout: 8000 })
   check('检查器渲染扩展 bridge iframe', Boolean(frameElement))
   const frame = await frameElement.contentFrame()
@@ -298,9 +300,17 @@ try {
     await consoleFrame.click('#validate')
     const validateOk = await waitToast(page, '校验通过', 15000)
     check('扩展面板动作 validate_workflow 生效', validateOk, (await toasts(page)).join(' | '))
+    // 启动成功后不再显示瞬时提示。验证新的运行 ID 和宿主持久化终态，不能沿用上一轮成功状态。
+    const firstId = await page.$eval('.header .tab-badge', el => el.title)
+    const createdRun = page.waitForResponse(r => r.request().method() === 'POST' &&
+      r.url() === BASE + '/api/workflows/' + workflowId + '/runs', { timeout: 20000 })
     await consoleFrame.click('#run')
-    const runOk = await waitToast(page, '运行已启动', 20000)
-    check('扩展面板动作 run_workflow 生效', runOk, (await toasts(page)).join(' | '))
+    const nextId = (await (await createdRun).json()).run_id
+    await page.waitForFunction(id => document.querySelector('.header .tab-badge')?.title === id &&
+      document.querySelector('.header .status-pill.succeeded'), { timeout: 20000 }, nextId)
+    const latest = (await api('GET', '/runs/' + nextId)).json
+    check('扩展面板动作 run_workflow 生效', nextId !== firstId && latest.workflow_id === workflowId &&
+      latest.state === 'succeeded', nextId)
     await consoleFrame.click('#unknown')
     await wait(900)
     const unknownResult = await consoleFrame.$eval('#result', (element) => (element.textContent ?? '').trim())
@@ -308,16 +318,17 @@ try {
     await wait(1500)
   }
 
-  // global_panel：顶栏入口打开扩展面板浮层。
-  check('顶栏出现扩展面板入口', await clickButtonByText(page, '扩展面板'))
+  // global_panel：设置入口打开模块面板浮层。
+  check('设置中出现模块面板入口', await openModuleTool(page, '模块面板'))
   const drawer = await page.waitForSelector('.bridge-panel .ui-bridge-frame', { timeout: 6000 }).catch(() => null)
   check('global_panel 浮层渲染扩展面板', Boolean(drawer))
   await page.screenshot({ path: path.join(outDir, '03-ui-bridge-actions.png') })
-  await page.click('.bridge-panel-head .btn').catch(() => {})
+  await page.click('.bridge-panel-head .btn')
+  await page.waitForSelector('.bridge-panel-backdrop', { hidden: true })
   await wait(300)
 
   // page / dialog 挂载点：打开独立页面，验证配置注入与自定义弹窗。
-  check('顶栏出现扩展页面入口', await clickButtonByText(page, '扩展页面'))
+  check('设置中出现模块页面入口', await openModuleTool(page, '模块页面'))
   const pageFrameElement = await page.waitForSelector('.bridge-page .ui-bridge-frame', { timeout: 8000 })
   const pageFrame = await pageFrameElement.contentFrame()
   const pageConnected = pageFrame
@@ -354,12 +365,9 @@ try {
   // interaction_decision：切到人工交互演示工作流，运行到等待交互，
   // 由自定义 dialog 面板读取事件中的 interaction_id 并直接提交决策。
   await waitRunState(page, ['succeeded', 'failed', 'cancelled', 'interrupted'], 30000)
-  const demoWorkflowValue = await page.evaluate(() => {
-    const options = [...document.querySelectorAll('select[aria-label="选择工作流"] option')]
-    return options.find((option) => (option.textContent ?? '').includes('人工交互'))?.value ?? ''
-  })
-  check('找到人工交互演示工作流', Boolean(demoWorkflowValue), demoWorkflowValue)
-  await page.select('select[aria-label="选择工作流"]', demoWorkflowValue)
+  const demo = await page.$(`.file-entry[data-workflow-id="${interactionWorkflowId}"]`)
+  check('找到人工交互演示工作流', Boolean(demo && interactionWorkflowId), interactionWorkflowId)
+  await openWorkflow(interactionWorkflowId)
   await page
     .waitForFunction(
       () =>
@@ -374,7 +382,7 @@ try {
 
   // 先打开扩展页面 / 弹窗（不经过内置交互面板），再通过宿主顶栏启动运行；
   // 运行进入 waiting_interaction 后由 dialog 面板提交 interaction_decision。
-  check('交互运行打开扩展页面入口', await clickButtonByText(page, '扩展页面'))
+  check('交互运行打开扩展页面入口', await openModuleTool(page, '模块页面'))
   const demoPageFrameElement = await page.waitForSelector('.bridge-page .ui-bridge-frame', { timeout: 8000 })
   const demoPageFrame = await demoPageFrameElement.contentFrame()
   await demoPageFrame?.waitForSelector('#status.connected', { timeout: 8000 }).catch(() => {})

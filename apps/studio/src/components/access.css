@@ -1,0 +1,129 @@
+.access-screen {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 32px;
+  border: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 14px/1.5 var(--sans);
+}
+.access-screen[open] { display: grid; place-items: center; }
+.access-screen::backdrop { background: var(--bg); }
+.access-pending, .access-brand, .access-host, .access-steps, .access-steps li,
+.access-field, .access-submit, .access-back, .access-account span { display: flex; align-items: center; }
+.access-pending { gap: 12px; color: var(--muted); }
+.access-card {
+  --art: #3966d6;
+  width: min(860px, 100%);
+  min-height: 492px;
+  display: grid;
+  grid-template-columns: 43% minmax(0, 1fr);
+  background: var(--paper);
+  border: 1px solid #dfe4ec;
+  border-radius: 20px;
+  overflow: hidden;
+  box-shadow: 0 24px 64px -32px #1b2e562b, 0 4px 12px -6px #1b2e5612;
+}
+.access-art {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  overflow: hidden;
+  padding: 32px;
+  background: radial-gradient(ellipse at 51% 48%, #e4edff, transparent 62%), #f4f7fc;
+  border-right: 1px solid var(--line);
+}
+.access-art::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: radial-gradient(circle, #c2cfe6 0.9px, transparent 1px) center / 16px 16px;
+  mask-image: linear-gradient(transparent, black 25%, black 75%, transparent);
+}
+.access-brand { gap: 10px; font-size: 19px; font-weight: 650; letter-spacing: -.55px; }
+.access-brand small { font-size: 11px; font-weight: 550; color: var(--ink-soft); background: #e5ebf5; padding: 2px 8px; border-radius: 20px; letter-spacing: 0; }
+.access-host { gap: 8px; color: var(--muted); font: 12px var(--mono); overflow-wrap: anywhere; }
+.access-graph { position: absolute; top: 50%; left: 0; transform: translateY(-50%); width: 100%; aspect-ratio: 360/282; }
+.access-graph > svg { display: block; width: 100%; stroke: #abbcd7; stroke-width: 1.6; }
+.access-route { stroke: #7093ec; stroke-width: 2; }
+.access-graph span {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border: 1px solid #d9e1ef;
+  border-radius: 14px;
+  color: #627491;
+  background: var(--paper);
+  box-shadow: 0 8px 18px -8px #324c7b30, 0 2px 4px #324c7b0a;
+}
+.access-graph span::before, .access-graph span::after {
+  position: absolute;
+  top: calc(50% - 4px);
+  content: '';
+  width: 6px;
+  height: 6px;
+  border: 1px solid #91a8cc;
+  border-radius: 50%;
+  background: white;
+}
+.access-graph span::before { left: -5px; }
+.access-graph span::after { right: -5px; }
+.access-graph .graph-in { left: 19%; top: 50.35%; color: var(--art); }
+.access-graph .graph-main {
+  left: 50%; top: 50.35%; width: 66px; height: 66px;
+  border-radius: 19px; color: var(--art); border-color: #87a6fe;
+  box-shadow: 0 0 0 5px #d6e3ff, 0 12px 30px -6px #406bdd44;
+}
+.access-graph .graph-main::before, .access-graph .graph-main::after { background: var(--art); border-color: var(--paper); }
+.access-graph .graph-up { left: 81%; top: 20.2%; color: var(--ok); }
+.access-graph .graph-down { left: 81%; top: 80.5%; }
+.access-form { align-self: center; padding: 48px clamp(36px, 4.7vw, 70px); }
+.access-steps { list-style: none; margin: 0 0 30px; padding: 0; font-size: 13px; gap: 14px; color: #747f90; }
+.access-steps li { gap: 8px; }
+.access-steps li:last-child::before { content: ''; height: 1px; width: 38px; margin-right: 6px; background: var(--line-strong); }
+.access-steps b { display: grid; place-items: center; width: 21px; height: 21px; font: 600 12px var(--sans); background: var(--soft); border-radius: 50%; }
+.access-steps [aria-current] { color: var(--ink); font-weight: 600; }
+.access-steps [aria-current] b { background: var(--ink); color: white; }
+.access-steps .passed b { background: var(--ok-bg); color: var(--ok); }
+.access-form h1 { font-size: 26px; line-height: 1.35; font-weight: 650; letter-spacing: -.6px; margin: 0 0 26px; }
+.access-form label { display: block; font-size: 13px; font-weight: 550; }
+.access-form label + label { margin-top: 17px; }
+.access-field {
+  margin-top: 8px; height: 44px; border: 1px solid var(--line-strong); border-radius: 9px;
+  color: var(--muted); padding: 0 0 0 13px; gap: 10px; background: var(--paper);
+}
+.access-field:focus-within { border-color: #7196f6; box-shadow: 0 0 0 3px #4d7cfe1c; }
+.access-field input { background: transparent; width: 0; flex: 1; height: 100%; font-size: 14px; font-weight: 400; color: var(--ink); border: 0; outline: none; padding: 0; }
+.access-field input::placeholder { color: #8490a0; }
+.access-field button { display: grid; place-items: center; width: 42px; height: 100%; border-radius: 8px; }
+.access-field button:hover, .access-back:hover { color: var(--ink); background: var(--soft); }
+.access-error { min-height: 29px; padding: 5px 0; font-size: 12px; color: var(--err); }
+.access-submit { width: 100%; height: 44px; background: var(--ink); color: white; justify-content: center; font-weight: 550; gap: 10px; border-radius: 9px; }
+.access-submit:hover { background: #303b49; }
+.access-back { margin: 14px auto -6px; color: var(--muted); padding: 5px 10px; font-size: 13px; gap: 6px; border-radius: 6px; }
+.access-back svg { transform: rotate(180deg); }
+.access-account span { gap: 8px; overflow-wrap: anywhere; min-width: 0; }
+.access-account button { flex-shrink: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .access-form { animation: access-in 180ms ease-out; }
+  .access-field, .access-submit { transition: border-color .15s, box-shadow .15s, background .15s; }
+  @keyframes access-in { from { opacity: 0; transform: translateY(5px); } }
+}
+@media (max-width: 740px) {
+  .access-screen { padding: 16px; }
+  .access-card { grid-template-columns: 1fr; min-height: 0; max-width: 440px; }
+  .access-art { padding: 20px 28px; border: 0; }
+  .access-graph, .access-host { display: none; }
+  .access-form { padding: 30px 28px; }
+}

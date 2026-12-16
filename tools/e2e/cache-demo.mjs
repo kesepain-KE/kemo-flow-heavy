@@ -1,8 +1,8 @@
 // KEMO-FLOW-HEAVY Phase 2 节点级缓存演示：
 // 创建夹具工作流（文本常量 → 文本大写），同一输入连跑两次验证第二次命中缓存，
 // 修改输入后验证缓存自然失效；全程只通过注册包与扩展点完成，不改内核。
-// 运行前提：宿主 serve 已在 http://127.0.0.1:8790 启动（text-tools 0.3.0，upper 声明 cacheable）。
-const BASE = 'http://127.0.0.1:8790/api'
+import { base as hostBase } from './support/base.mjs'
+const BASE = hostBase + '/api'
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function api(method, path, body) {
