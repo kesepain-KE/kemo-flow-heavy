@@ -29,6 +29,22 @@ use crate::workflow::{
     resolve_with_options, ResolveOptions, ResolvedNode, ResolvedWorkflow, WorkflowDocument,
 };
 
+/// Windows 的 canonicalize 会返回 `\\?\C:\...`。Node 对扩展路径支持良好，
+/// 但测试预加载（NODE_OPTIONS --require）等入口在部分版本会把它误解析为 UNC。
+/// 传给解释器的脚本入口因此去掉设备前缀，仍保持绝对路径。
+#[cfg(windows)]
+fn interpreter_entry_path(entry: &Path) -> String {
+    let path = entry.to_string_lossy();
+    path.strip_prefix(r"\\?\")
+        .unwrap_or(path.as_ref())
+        .to_owned()
+}
+
+#[cfg(not(windows))]
+fn interpreter_entry_path(entry: &Path) -> String {
+    entry.to_string_lossy().into_owned()
+}
+
 /// 顶层节点返回时同步持久化，不能等并发批次中其他节点（例如人工审批）结束。
 pub type CheckpointWriter = Arc<
     dyn Fn(&str, &OpaqueId, &BTreeMap<String, Vec<DataValue>>) -> Result<(), RuntimeError>
@@ -1138,7 +1154,7 @@ impl Engine {
                 .interpreter_for(&executor_entry.meta.languages)
             {
                 Some(interpreter) => {
-                    let mut args = vec![resolved.executor_entry.to_string_lossy().to_string()];
+                    let mut args = vec![interpreter_entry_path(&resolved.executor_entry)];
                     args.extend(resolved.args.clone());
                     (interpreter, args)
                 }
@@ -1735,6 +1751,21 @@ mod tests {
 
     fn repo_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    #[test]
+    fn interpreter_entry_path_removes_windows_device_prefix() {
+        let input = if cfg!(windows) {
+            r"\\?\D:\repo\runner.js"
+        } else {
+            "/repo/runner.js"
+        };
+        let expected = if cfg!(windows) {
+            r"D:\repo\runner.js"
+        } else {
+            input
+        };
+        assert_eq!(interpreter_entry_path(Path::new(input)), expected);
     }
 
     fn fixture_engine() -> (Engine, PathBuf) {
