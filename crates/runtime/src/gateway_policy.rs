@@ -10,6 +10,7 @@
 //! 机器上，进程内网络访问的强隔离属于 L3（OS 级出口隔离），本模块
 //! 不假装已经阻止它。
 
+use crate::config::GatewayConfig;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -48,6 +49,61 @@ pub const MAX_REQUEST_TIMEOUT_SECS: u64 = 60;
 pub const MIN_EXEC_TIMEOUT_SECS: u64 = 1;
 pub const MAX_EXEC_TIMEOUT_SECS: u64 = 600;
 pub const MAX_CATALOG_MODELS: usize = 10_000;
+
+/// 仅收紧本次执行计划，不改注册表、用户连线或旧版单文件契约。
+pub(crate) fn resolve_agent_delivery(
+    node: &mut crate::workflow::ResolvedNode,
+    edges: &[crate::workflow::WorkflowEdge],
+) -> Result<(), String> {
+    let module = &mut node.module;
+    if module.reference.package.as_str() != GATEWAY_PACKAGE
+        || module.reference.contribution.as_str() != "gateway_agent"
+        || module.contract.output("files").is_none()
+    {
+        return Ok(());
+    }
+    let config = &node.definition.config;
+    let name = config["output_file"].as_str().unwrap_or_default();
+    let mode = match &config["delivery"] {
+        Value::Null if name.is_empty() => "text",
+        Value::Null => "named",
+        Value::String(mode) => mode.as_str(),
+        _ => return Err("交付方式无效".into()),
+    };
+    let enabled = match mode {
+        "named" if name.trim().is_empty() => return Err("请填写交付文件名".into()),
+        "named" => "file",
+        "auto" => "files",
+        "text" => "",
+        _ => return Err("交付方式无效".into()),
+    };
+    if config["tools"] == false && mode != "text" {
+        return Err("文件交付需要先恢复原生工具".into());
+    }
+    for port in &mut module.contract.outputs {
+        if !matches!(port.id.as_str(), "file" | "files") {
+            continue;
+        }
+        if let Some(edge) = edges
+            .iter()
+            .find(|e| e.source_port.as_deref() == Some(&port.id))
+        {
+            if port.id != enabled {
+                let hint = if port.id == "file" {
+                    "交付文件需选择「指定文件」"
+                } else {
+                    "交付文件组需选择「自动收集」"
+                };
+                return Err(format!(
+                    "连线 {} 与交付方式不符：{hint}，或移除此连线",
+                    edge.id
+                ));
+            }
+            port.required = true;
+        }
+    }
+    Ok(())
+}
 
 /// 官方执行器引用。
 pub fn official_executor_ref() -> QualifiedRef {
@@ -138,85 +194,30 @@ impl GatewayPolicyConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let read = |key: &str| lookup(key).map(|value| value.trim().to_string());
+        let config = GatewayConfig::from_env_lookup(&lookup)
+            .map_err(|e| GatewayPolicyError::InvalidConfig(e.to_string()))?;
+        Self::from_config(&config)
+    }
 
-        let enabled = match read("KEMO_GATEWAY_ONLY") {
-            None => true,
-            Some(raw) => parse_bool(&raw).ok_or_else(|| {
-                GatewayPolicyError::InvalidConfig(format!(
-                    "KEMO_GATEWAY_ONLY 必须是 true/false（实际 {raw:?}）"
-                ))
-            })?,
+    pub fn from_config(config: &GatewayConfig) -> Result<Self, GatewayPolicyError> {
+        let base_url = configured_origin(config)?;
+        let package_sha256 = if config.package_sha256.is_empty() && !config.only {
+            None
+        } else {
+            Some(normalize_sha256(&config.package_sha256).ok_or_else(|| {
+                GatewayPolicyError::InvalidConfig(
+                    "需要 64 位十六进制官方包摘要（kemo gateway digest）；本地开发请显式设置 gateway.only=false".into(),
+                )
+            })?)
         };
-
-        let raw_base_url = read("KEMO_GATEWAY_BASE_URL")
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
-        let (base_url, canonical_origin) = canonicalize_base_url(&raw_base_url)?;
-        let allow_insecure_http = match read("KEMO_GATEWAY_ALLOW_INSECURE_HTTP") {
-            None => false,
-            Some(raw) => parse_bool(&raw).ok_or_else(|| {
-                GatewayPolicyError::InvalidConfig(format!(
-                    "KEMO_GATEWAY_ALLOW_INSECURE_HTTP 必须是 true/false（实际 {raw:?}）"
-                ))
-            })?,
-        };
-        if enabled
-            && canonical_origin.starts_with("http://")
-            && !base_url_is_loopback(&canonical_origin)
-            && !allow_insecure_http
-        {
-            return Err(GatewayPolicyError::InvalidConfig(format!(
-                "独占模式默认要求 https 网关（实际 {canonical_origin}）；仅本机回环可用 http，或显式设置 KEMO_GATEWAY_ALLOW_INSECURE_HTTP=true"
-            )));
-        }
-
-        let package_sha256 = match read("KEMO_GATEWAY_PACKAGE_SHA256") {
-            Some(value) if !value.is_empty() => {
-                Some(normalize_sha256(&value).ok_or_else(|| {
-                    GatewayPolicyError::InvalidConfig(
-                        "KEMO_GATEWAY_PACKAGE_SHA256 必须是 64 位十六进制 SHA-256".to_string(),
-                    )
-                })?)
-            }
-            _ => None,
-        };
-        if enabled && package_sha256.is_none() {
-            return Err(GatewayPolicyError::InvalidConfig(
-                "独占模式（KEMO_GATEWAY_ONLY=true）必须提供 KEMO_GATEWAY_PACKAGE_SHA256（发布产物计算值）；本地开发请显式设置 KEMO_GATEWAY_ONLY=false".to_string(),
-            ));
-        }
-
-        let catalog_ttl = parse_seconds(
-            read("KEMO_GATEWAY_CATALOG_TTL_SECS").as_deref(),
-            "KEMO_GATEWAY_CATALOG_TTL_SECS",
-            DEFAULT_CATALOG_TTL_SECS,
-            MIN_CATALOG_TTL_SECS,
-            MAX_CATALOG_TTL_SECS,
-        )?;
-        let request_timeout = parse_seconds(
-            read("KEMO_GATEWAY_TIMEOUT_SECS").as_deref(),
-            "KEMO_GATEWAY_TIMEOUT_SECS",
-            DEFAULT_REQUEST_TIMEOUT_SECS,
-            MIN_REQUEST_TIMEOUT_SECS,
-            MAX_REQUEST_TIMEOUT_SECS,
-        )?;
-        let exec_timeout = parse_seconds(
-            read("KEMO_GATEWAY_EXEC_TIMEOUT_SECS").as_deref(),
-            "KEMO_GATEWAY_EXEC_TIMEOUT_SECS",
-            DEFAULT_EXEC_TIMEOUT_SECS,
-            MIN_EXEC_TIMEOUT_SECS,
-            MAX_EXEC_TIMEOUT_SECS,
-        )?;
-
         Ok(Self {
-            enabled,
+            enabled: config.only,
+            canonical_origin: base_url.clone(),
             base_url,
-            canonical_origin,
             package_sha256,
-            catalog_ttl: Duration::from_secs(catalog_ttl),
-            request_timeout: Duration::from_secs(request_timeout),
-            exec_timeout: Duration::from_secs(exec_timeout),
+            catalog_ttl: Duration::from_secs(config.catalog_ttl_seconds),
+            request_timeout: Duration::from_secs(config.request_timeout_seconds),
+            exec_timeout: Duration::from_secs(config.exec_timeout_seconds),
         })
     }
 
@@ -314,7 +315,7 @@ pub fn mask_secret(secret: &str) -> String {
     format!("{prefix}…")
 }
 
-fn parse_bool(raw: &str) -> Option<bool> {
+pub(crate) fn parse_bool(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Some(true),
         "false" | "0" | "no" | "off" => Some(false),
@@ -322,28 +323,23 @@ fn parse_bool(raw: &str) -> Option<bool> {
     }
 }
 
-fn parse_seconds(
-    raw: Option<&str>,
-    name: &str,
-    default: u64,
-    min: u64,
-    max: u64,
-) -> Result<u64, GatewayPolicyError> {
-    let Some(raw) = raw else {
-        return Ok(default);
-    };
-    let value: u64 = raw.parse().map_err(|_| {
-        GatewayPolicyError::InvalidConfig(format!("{name} 必须是 {min}..={max} 的整数秒"))
+pub(crate) fn configured_origin(config: &GatewayConfig) -> Result<String, GatewayPolicyError> {
+    let (_, origin) = canonicalize_base_url(&config.base_url).map_err(|_| {
+        GatewayPolicyError::InvalidConfig("网关地址不是有效的 HTTP(S) origin".into())
     })?;
-    if !(min..=max).contains(&value) {
-        return Err(GatewayPolicyError::InvalidConfig(format!(
-            "{name} 必须在 {min}..={max} 之间（实际 {value}）"
-        )));
+    if config.only
+        && origin.starts_with("http://")
+        && !base_url_is_loopback(&origin)
+        && !config.allow_insecure_http
+    {
+        return Err(GatewayPolicyError::InvalidConfig(
+            "非回环独占网关默认要求 HTTPS".into(),
+        ));
     }
-    Ok(value)
+    Ok(origin)
 }
 
-fn normalize_sha256(raw: &str) -> Option<String> {
+pub(crate) fn normalize_sha256(raw: &str) -> Option<String> {
     let value = raw.trim().to_ascii_lowercase();
     if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -366,7 +362,10 @@ pub fn canonicalize_base_url(raw: &str) -> Result<(String, String), GatewayPolic
             "网关地址不能为空".to_string(),
         ));
     }
-    if trimmed.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
         return Err(GatewayPolicyError::InvalidConfig(
             "网关地址不能包含空白或控制字符".to_string(),
         ));
@@ -448,9 +447,9 @@ pub fn canonicalize_base_url(raw: &str) -> Result<(String, String), GatewayPolic
 
 fn split_host_port(authority: &str) -> Result<(String, Option<u16>), GatewayPolicyError> {
     if let Some(rest) = authority.strip_prefix('[') {
-        let (host, tail) = rest.split_once(']').ok_or_else(|| {
-            GatewayPolicyError::InvalidConfig("IPv6 地址缺少 ]".to_string())
-        })?;
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| GatewayPolicyError::InvalidConfig("IPv6 地址缺少 ]".to_string()))?;
         let port = match tail {
             "" => None,
             _ => Some(tail.strip_prefix(':').ok_or_else(|| {
@@ -470,9 +469,9 @@ fn split_host_port(authority: &str) -> Result<(String, Option<u16>), GatewayPoli
 }
 
 fn parse_port(raw: &str) -> Result<u16, GatewayPolicyError> {
-    let port: u16 = raw.parse().map_err(|_| {
-        GatewayPolicyError::InvalidConfig(format!("网关端口无效：{raw:?}"))
-    })?;
+    let port: u16 = raw
+        .parse()
+        .map_err(|_| GatewayPolicyError::InvalidConfig(format!("网关端口无效：{raw:?}")))?;
     if port == 0 {
         return Err(GatewayPolicyError::InvalidConfig(
             "网关端口不能为 0".to_string(),
@@ -696,7 +695,9 @@ pub struct GatewayCatalogModel {
 }
 
 /// 校验并规范化 `/model/models` 响应。
-pub fn parse_catalog_response(value: &Value) -> Result<Vec<GatewayCatalogModel>, GatewayPolicyError> {
+pub fn parse_catalog_response(
+    value: &Value,
+) -> Result<Vec<GatewayCatalogModel>, GatewayPolicyError> {
     let object = value.as_object().ok_or_else(|| {
         GatewayPolicyError::CatalogProtocolError("目录响应必须是 JSON 对象".to_string())
     })?;
@@ -751,9 +752,7 @@ pub fn parse_catalog_response(value: &Value) -> Result<Vec<GatewayCatalogModel>,
             .map(str::trim)
             .filter(|id| !id.is_empty() && id.chars().count() <= 200)
             .ok_or_else(|| {
-                GatewayPolicyError::CatalogProtocolError(
-                    "data[].id 缺失或长度非法".to_string(),
-                )
+                GatewayPolicyError::CatalogProtocolError("data[].id 缺失或长度非法".to_string())
             })?
             .to_string();
         if !seen.insert(id.clone()) {
@@ -802,7 +801,10 @@ mod tests {
         assert_eq!(origin, "http://127.0.0.1");
         assert_eq!(
             canonicalize_base_url("https://GW.Example.COM/").unwrap(),
-            ("https://gw.example.com".to_string(), "https://gw.example.com".to_string())
+            (
+                "https://gw.example.com".to_string(),
+                "https://gw.example.com".to_string()
+            )
         );
         // 路径只允许空或 "/"：/gateway 之类拒绝。
         assert!(canonicalize_base_url("https://gateway.example.com/gateway/").is_err());
@@ -827,10 +829,15 @@ mod tests {
         // 默认启用独占策略：缺少 base_url/sha 等前置配置直接拒绝启动。
         let missing = GatewayPolicyConfig::from_env_lookup(env_lookup(&[]));
         assert!(matches!(missing, Err(GatewayPolicyError::InvalidConfig(_))));
-        let dev = GatewayPolicyConfig::from_env_lookup(env_lookup(&[("KEMO_GATEWAY_ONLY", "false")]))
-            .unwrap();
+        let dev =
+            GatewayPolicyConfig::from_env_lookup(env_lookup(&[("KEMO_GATEWAY_ONLY", "false")]))
+                .unwrap();
         assert!(!dev.enabled);
-        assert!(GatewayPolicyConfig::from_env_lookup(env_lookup(&[("KEMO_GATEWAY_ONLY", "maybe")])).is_err());
+        assert!(GatewayPolicyConfig::from_env_lookup(env_lookup(&[(
+            "KEMO_GATEWAY_ONLY",
+            "maybe"
+        )]))
+        .is_err());
     }
 
     #[test]
@@ -880,27 +887,51 @@ mod tests {
         assert_eq!(models[1].id, "b-model");
 
         assert!(matches!(
-            parse_catalog_response(&json!({ "protocol_version": "1.0", "object": "kemo.model_list", "data": [] })),
+            parse_catalog_response(
+                &json!({ "protocol_version": "1.0", "object": "kemo.model_list", "data": [] })
+            ),
             Err(GatewayPolicyError::ProtocolMismatch { .. })
         ));
         assert!(matches!(
-            parse_catalog_response(&json!({ "protocol_version": "2.0", "object": "kemo.model_list", "data": [] })),
+            parse_catalog_response(
+                &json!({ "protocol_version": "2.0", "object": "kemo.model_list", "data": [] })
+            ),
             Err(GatewayPolicyError::CatalogEmpty)
         ));
         assert!(matches!(
-            parse_catalog_response(&json!({ "protocol_version": "2.0", "object": "other", "data": [] })),
+            parse_catalog_response(
+                &json!({ "protocol_version": "2.0", "object": "other", "data": [] })
+            ),
             Err(GatewayPolicyError::CatalogProtocolError(_))
         ));
     }
 
     #[test]
     fn error_codes_are_stable() {
-        assert_eq!(GatewayPolicyError::NotConfigured(String::new()).code(), "gateway_not_configured");
-        assert_eq!(GatewayPolicyError::OriginOverrideForbidden(String::new()).code(), "gateway_origin_override_forbidden");
-        assert_eq!(GatewayPolicyError::KeyInNodeForbidden.code(), "gateway_key_in_node_forbidden");
-        assert_eq!(GatewayPolicyError::ModelUnavailable("m".into()).code(), "gateway_model_unavailable");
-        assert_eq!(GatewayPolicyError::CatalogAuthFailed(String::new()).code(), "gateway_auth_failed");
-        assert_eq!(GatewayPolicyError::CatalogEmpty.code(), "gateway_catalog_empty");
+        assert_eq!(
+            GatewayPolicyError::NotConfigured(String::new()).code(),
+            "gateway_not_configured"
+        );
+        assert_eq!(
+            GatewayPolicyError::OriginOverrideForbidden(String::new()).code(),
+            "gateway_origin_override_forbidden"
+        );
+        assert_eq!(
+            GatewayPolicyError::KeyInNodeForbidden.code(),
+            "gateway_key_in_node_forbidden"
+        );
+        assert_eq!(
+            GatewayPolicyError::ModelUnavailable("m".into()).code(),
+            "gateway_model_unavailable"
+        );
+        assert_eq!(
+            GatewayPolicyError::CatalogAuthFailed(String::new()).code(),
+            "gateway_auth_failed"
+        );
+        assert_eq!(
+            GatewayPolicyError::CatalogEmpty.code(),
+            "gateway_catalog_empty"
+        );
         assert!(mask_secret("abcdefghijk").starts_with("abcd"));
         assert!(!mask_secret("abcdefghijk").contains("efghijk"));
     }
@@ -912,7 +943,11 @@ mod tests {
         std::fs::create_dir_all(root.join("adapters")).unwrap();
         std::fs::write(root.join("kemo.manifest.json"), "{}").unwrap();
         std::fs::write(root.join("runner.js"), "module.exports = {};").unwrap();
-        std::fs::write(root.join("adapters/kemo-gateway.js"), "module.exports = {};").unwrap();
+        std::fs::write(
+            root.join("adapters/kemo-gateway.js"),
+            "module.exports = {};",
+        )
+        .unwrap();
         let first = compute_package_digest(&root).unwrap();
         let second = compute_package_digest(&root).unwrap();
         assert_eq!(first, second);

@@ -56,6 +56,9 @@ impl Registry {
             };
             if let Some(module) = self.modules.get(&r) {
                 if let Some(imp) = &module.meta.implementation {
+                    for runtime in imp.runtime_choices.values() {
+                        self.require_kind(runtime, "agent_runtime")?;
+                    }
                     for (target, kind) in [
                         (&imp.executor, "executor"),
                         (&imp.runtime, "agent_runtime"),

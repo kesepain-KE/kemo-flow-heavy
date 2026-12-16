@@ -29,6 +29,13 @@ use crate::workflow::{
     resolve_with_options, ResolveOptions, ResolvedNode, ResolvedWorkflow, WorkflowDocument,
 };
 
+/// 顶层节点返回时同步持久化，不能等并发批次中其他节点（例如人工审批）结束。
+pub type CheckpointWriter = Arc<
+    dyn Fn(&str, &OpaqueId, &BTreeMap<String, Vec<DataValue>>) -> Result<(), RuntimeError>
+        + Send
+        + Sync,
+>;
+
 /// 运行选项。
 #[derive(Clone)]
 pub struct RunOptions {
@@ -51,6 +58,7 @@ pub struct RunOptions {
     pub retry_backoff_max_ms: u64,
     /// 检查点恢复种子：已完成节点的输出、跳过集合、重跑计数与控制门状态。
     pub resume: Option<ResumeSeed>,
+    pub checkpoint: Option<CheckpointWriter>,
     /// 独占模式下宿主注入的官方网关环境（仅对官方 gateway-executor 生效）。
     pub gateway_env: Option<EnvMap>,
     /// 独占模式下宿主注入的官方网关密钥（仅对官方 gateway-executor 生效）。
@@ -76,6 +84,27 @@ pub struct ResumeSeed {
 }
 
 impl RunOptions {
+    pub fn for_host(
+        workspace_root: PathBuf,
+        max_parallel: usize,
+        timeout: Duration,
+        policy: &crate::GatewayPolicyConfig,
+        key: Option<&str>,
+    ) -> Self {
+        let mut options = Self::new(workspace_root);
+        options.max_parallel = max_parallel;
+        options.node_timeout = Some(timeout);
+        if policy.is_enforced() {
+            options.gateway_env = Some(EnvMap::from([(
+                "KEMO_GATEWAY_BASE_URL".into(),
+                policy.base_url.clone(),
+            )]));
+            options.gateway_secrets =
+                key.map(|value| EnvMap::from([("KEMO_GATEWAY_API_KEY".into(), value.into())]));
+        }
+        options
+    }
+
     pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
         Self {
             workspace_root: workspace_root.into(),
@@ -89,6 +118,7 @@ impl RunOptions {
             retry_backoff_base_ms: 100,
             retry_backoff_max_ms: 1000,
             resume: None,
+            checkpoint: None,
             gateway_env: None,
             gateway_secrets: None,
         }
@@ -519,7 +549,8 @@ impl Engine {
                                             )
                                         })
                                     });
-                                    continue 'schedule;
+                                    // join_all 已经执行了同批的其他节点；先消费它们的结果，不能重复外部副作用。
+                                    break 'outcome;
                                 }
                                 for gate in workflow
                                     .control_outgoing
@@ -810,8 +841,15 @@ impl Engine {
                 if skipped.contains(&edge.source_node) {
                     return NodeStatus::Skip(format!("上游节点 {} 已跳过", edge.source_node));
                 }
-                if !completed.contains_key(&edge.source_node) {
+                let Some(upstream) = completed.get(&edge.source_node) else {
                     return NodeStatus::Pending;
+                };
+                if crate::workflow::text_tool(
+                    &workflow.nodes[&edge.source_node].module.reference,
+                    "all_of",
+                ) && !upstream.contains_key("d")
+                {
+                    return NodeStatus::Skip("汇合条件未满足".to_string());
                 }
             }
         }
@@ -840,6 +878,33 @@ impl Engine {
                 .entry(edge.target_port.clone())
                 .or_default()
                 .extend(values.iter().cloned());
+        }
+        // 报告连接的是执行文本而非文件；仅传递单份交付物的名字，不引入隐式文件读取权限。
+        if crate::workflow::text_tool(&workflow.nodes[node_id].module.reference, "report")
+            && !inputs.contains_key("source_name")
+        {
+            if let Some(outputs) = edges
+                .iter()
+                .find(|e| e.target_port == "text_in")
+                .and_then(|e| completed.get(&e.source_node))
+            {
+                let mut names = outputs
+                    .values()
+                    .flatten()
+                    .filter(|v| v.data_type.is_media())
+                    .filter_map(|v| v.value.as_ref()?.get("file_name")?.as_str());
+                if let (Some(name), None) = (names.next(), names.next()) {
+                    inputs.insert(
+                        "source_name".into(),
+                        vec![DataValue {
+                            data_type: kemo_contracts::data::DataType::String,
+                            custom_type: None,
+                            dimension: kemo_contracts::data::Dimension::Single,
+                            value: Some(json!(name)),
+                        }],
+                    );
+                }
+            }
         }
         inputs
     }
@@ -906,39 +971,50 @@ impl Engine {
     where
         S: FnMut(Envelope) + Send,
     {
-        // 子工作流：作为普通模块节点执行，但内部顺序执行另一个已注册工作流文档。
-        if matches!(
+        let outcome = if matches!(
             node.module
                 .implementation
                 .as_ref()
                 .map(|implementation| implementation.kind.as_str()),
             Some("subworkflow")
         ) {
-            return self
-                .execute_subworkflow_node(
-                    run_id,
-                    node_id,
-                    node,
-                    execution_id,
-                    inputs,
-                    options,
-                    emitter,
-                    depth,
+            self.execute_subworkflow_node(
+                run_id,
+                node_id,
+                node,
+                execution_id,
+                inputs,
+                options,
+                emitter,
+                depth,
+            )
+            .await
+        } else {
+            self.execute_leaf_node(
+                run_id,
+                node_id,
+                node,
+                execution_id,
+                inputs,
+                config_inputs,
+                options,
+                emitter,
+                attempt,
+            )
+            .await
+        };
+        if let (Some(write), Ok((outputs, _, _))) = (&options.checkpoint, &outcome) {
+            write(node_id, execution_id, outputs).map_err(|error| {
+                (
+                    ExecutorFailure::new(
+                        kemo_contracts::executor::ExecutorErrorCode::InternalError,
+                        format!("无法保存节点检查点：{error}"),
+                    ),
+                    false,
                 )
-                .await;
+            })?;
         }
-        self.execute_leaf_node(
-            run_id,
-            node_id,
-            node,
-            execution_id,
-            inputs,
-            config_inputs,
-            options,
-            emitter,
-            attempt,
-        )
-        .await
+        outcome
     }
 
     /// 单节点执行（普通执行器/脚本/智能体模块）；子工作流由 `execute_node` 分派。
@@ -968,7 +1044,7 @@ impl Engine {
         let node_started = Instant::now();
         let resolved = self
             .registry
-            .resolve_execution(&node.module.reference)
+            .resolve_configured_execution(&node.module.reference, &node.definition.config)
             .map_err(|error| {
                 (
                     ExecutorFailure::new(
@@ -981,7 +1057,7 @@ impl Engine {
 
         // 节点级缓存：命中则复用上次成功执行的输出 / 产物 / 控制信号，
         // 不再启动执行器进程。键在“解析执行计划”之后计算，保证模块存在。
-        let cache_key = if node.module.cacheable {
+        let cache_key = if node.module.cacheable && node.gateway_key.is_none() {
             self.cache.as_ref().and_then(|_| {
                 self.registry.module(&node.module.reference).map(|entry| {
                     compute_key(
@@ -1057,7 +1133,10 @@ impl Engine {
         let (program, args) = if resolved.transport == "http" {
             (PathBuf::new(), Vec::new())
         } else {
-            match interpreter_for(&executor_entry.meta.languages) {
+            match self
+                .executors
+                .interpreter_for(&executor_entry.meta.languages)
+            {
                 Some(interpreter) => {
                     let mut args = vec![resolved.executor_entry.to_string_lossy().to_string()];
                     args.extend(resolved.args.clone());
@@ -1070,6 +1149,17 @@ impl Engine {
             .timeout_seconds
             .map(Duration::from_secs)
             .or(options.node_timeout);
+        let official_gateway = crate::gateway_policy::official_executor_ref();
+        let timeout = if self.registry.policy.is_enforced() && resolved.executor == official_gateway
+        {
+            Some(
+                timeout
+                    .unwrap_or(self.registry.policy.exec_timeout)
+                    .min(self.registry.policy.exec_timeout),
+            )
+        } else {
+            timeout
+        };
         let deadline_epoch_ms = timeout.map(|duration| {
             (std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1079,11 +1169,22 @@ impl Engine {
         });
         // 独占模式下，宿主对官方 gateway-executor 注入固定网关地址与密钥；
         // 节点/配置里的同名字段在注册包内被覆盖，避免工作流携带或改写网关凭据。
-        let official_gateway = crate::gateway_policy::official_executor_ref();
         let (mut context_env, mut context_secrets) = (options.env.clone(), options.secrets.clone());
         if resolved.executor == official_gateway {
+            if !self.registry.policy.is_enforced() {
+                if let Some(key) = &node.gateway_key {
+                    context_env
+                        .get_or_insert_with(Default::default)
+                        .insert("KEMO_RUN_GATEWAY_ORIGIN".into(), key.origin.clone());
+                    context_secrets
+                        .get_or_insert_with(Default::default)
+                        .insert("KEMO_GATEWAY_API_KEY".into(), key.api_key.clone());
+                }
+            }
             if let Some(extra) = options.gateway_env.as_ref() {
-                context_env.get_or_insert_with(Default::default).extend(extra.clone());
+                context_env
+                    .get_or_insert_with(Default::default)
+                    .extend(extra.clone());
             }
             if let Some(extra) = options.gateway_secrets.as_ref() {
                 context_secrets
@@ -1091,6 +1192,32 @@ impl Engine {
                     .extend(extra.clone());
             }
         }
+        // 本机进程只收到已连线文件的独立副本。远程执行器不接收本机路径。
+        let can_read = |id| {
+            self.registry
+                .require_permission(id, "workspace.read")
+                .is_ok()
+        };
+        let mut staged = if resolved.transport == "process"
+            && inputs
+                .values()
+                .flatten()
+                .any(|v| v.data_type == kemo_contracts::data::DataType::File)
+            && can_read(&executor_entry.package_id)
+            && can_read(&node.module.reference.package)
+        {
+            self.cas.stage_inputs(&inputs, &temp_dir).map_err(|error| {
+                (
+                    ExecutorFailure::new(
+                        kemo_contracts::executor::ExecutorErrorCode::InternalError,
+                        format!("文件输入准备失败：{error}"),
+                    ),
+                    false,
+                )
+            })?
+        } else {
+            Default::default()
+        };
         let context = ExecutionContext {
             workspace_path: run_dir.to_string_lossy().to_string(),
             output_dir: node_output_dir.to_string_lossy().to_string(),
@@ -1098,7 +1225,7 @@ impl Engine {
             env: context_env,
             secrets: context_secrets,
             run_vars: None,
-            assets: None,
+            assets: (!staged.assets.is_empty()).then(|| std::mem::take(&mut staged.assets)),
             limits: Some(self.executors.limits.clone()),
             deadline_epoch_ms,
         };
@@ -1592,29 +1719,6 @@ fn artifact_payload(artifact: &MaterializedArtifact) -> Value {
         payload.insert("file_name".to_string(), json!(file_name));
     }
     Value::Object(payload)
-}
-
-pub fn interpreter_for(languages: &[String]) -> Option<PathBuf> {
-    for language in languages {
-        match language.to_ascii_lowercase().as_str() {
-            "javascript" | "js" | "typescript" | "ts" | "node" => {
-                return Some(
-                    std::env::var_os("KEMO_NODE_BIN")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from("node")),
-                );
-            }
-            "python" | "python3" => {
-                return Some(
-                    std::env::var_os("KEMO_PYTHON_BIN")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from("python")),
-                );
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 /// 确保目录存在（供服务层调用）。

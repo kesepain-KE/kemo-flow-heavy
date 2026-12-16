@@ -115,13 +115,7 @@ impl std::fmt::Debug for GatewayCatalogService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GatewayCatalogService")
             .field("policy", &self.policy)
-            .field(
-                "api_key",
-                &self
-                    .api_key
-                    .as_deref()
-                    .map(crate::gateway_policy::mask_secret),
-            )
+            .field("has_api_key", &self.api_key.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -282,10 +276,7 @@ impl GatewayCatalogService {
         let response = self
             .client
             .get(&url)
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("Bearer {api_key}"),
-            )
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
             .header("X-Kemo-Protocol-Version", GATEWAY_WIRE_VERSION)
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
@@ -349,9 +340,7 @@ fn map_transport_error(error: reqwest::Error) -> GatewayPolicyError {
     } else if error.is_connect() {
         GatewayPolicyError::CatalogUnavailable(format!("无法连接网关：{error}"))
     } else if error.is_redirect() {
-        GatewayPolicyError::CatalogProtocolError(
-            "网关返回重定向；策略禁止跟随重定向".to_string(),
-        )
+        GatewayPolicyError::CatalogProtocolError("网关返回重定向；策略禁止跟随重定向".to_string())
     } else {
         GatewayPolicyError::CatalogUnavailable(format!("请求网关失败：{error}"))
     }
