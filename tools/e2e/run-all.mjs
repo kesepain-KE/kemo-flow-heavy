@@ -102,7 +102,9 @@ async function run({ name, mode }) {
     }
     mock?.close()
     // 路径只能来自本次 mkdtemp；不清理调用者指定的目录。
-    fs.rmSync(sandbox, { recursive: true, maxRetries: 6, retryDelay: 200 })
+    // Windows 上宿主退出后，执行器可能仍在释放工作目录句柄；留出有限的重试窗口。
+    if (process.platform === 'win32') await new Promise(resolve => setTimeout(resolve, 500))
+    fs.rmSync(sandbox, { recursive: true, maxRetries: 50, retryDelay: 200 })
   }
   if (live) output = output.replaceAll(process.env.KEMO_GATEWAY_API_KEY, '[redacted]')
   fs.writeFileSync(log, output)
