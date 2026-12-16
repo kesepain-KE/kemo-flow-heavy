@@ -113,6 +113,15 @@ async function runWithDecision(approved, label) {
     if (['succeeded', 'failed', 'cancelled', 'interrupted'].includes(runState)) break
   }
   if (runState !== 'succeeded') throw new Error(`[${label}] 决策后运行未成功：${runState}`)
+  // 状态与事件分属不同请求；看到终态后继续追平最后一页，避免把尚未读到的 run.finished 判为缺失。
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const page = await api(`/runs/${encodeURIComponent(run.run_id)}/events?since_seq=${seq}&limit=500`)
+    if (page.events.length > 0) {
+      events.push(...page.events)
+      seq = page.last_seq
+    }
+    if (!page.has_more) break
+  }
   const types = new Set(events.map((event) => event.type))
   for (const expected of ['node.interaction_requested', 'node.interaction_resolved', 'node.succeeded', 'run.finished']) {
     if (!types.has(expected)) throw new Error(`[${label}] 缺少事件类型 ${expected}`)
