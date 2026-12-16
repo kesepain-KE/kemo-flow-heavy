@@ -179,9 +179,9 @@ try {
     Check "卸载后保留原始数据库" ($dbHash -and (Get-FileHash -LiteralPath $database).Hash -eq $dbHash)
     # NSIS 卸载后会记忆安装路径，不能把下一次安装指向本次临时目录。
     $key = Get-Item -LiteralPath $locationKey -ErrorAction SilentlyContinue
-    if ($key -and $key.GetValue("") -eq $installDir -and !(Test-Path -LiteralPath $uninstallKey)) {
+    if ($key -and $key.GetValue("") -eq $installDir -and !(Test-Path -LiteralPath $uninstallKey) -and $key.GetValueNames() -contains '(default)') {
       if ($previousLocation) { Set-Item -LiteralPath $locationKey -Value $previousLocation }
-      else { Remove-ItemProperty -LiteralPath $locationKey -Name "(default)" }
+      elseif ($key.GetValueNames() -contains '(default)') { Remove-ItemProperty -LiteralPath $locationKey -Name "(default)" }
     }
   }
 }
