@@ -12,6 +12,7 @@
 
 const path = require('node:path')
 const readline = require('node:readline')
+const { randomUUID } = require('node:crypto')
 
 const PROTOCOL = 'kemo.contracts/executor/v1'
 const EXECUTOR = { id: 'kemo.builtin.kemo-gateway/gateway-executor', version: '0.1.0' }
@@ -20,7 +21,26 @@ const send = (message) => {
   process.stdout.write(`${JSON.stringify(message)}\n`)
 }
 
-const cancelled = new Set()
+const running = new Map()
+const approvals = new Map()
+
+async function interact(requestId, schema, signal) {
+  signal.throwIfAborted()
+  const interactionId = 'int_native_' + randomUUID().replaceAll('-', '')
+  const { promise, resolve, reject } = Promise.withResolvers()
+  const abort = () => reject(signal.reason)
+  signal.addEventListener('abort', abort, { once: true })
+  approvals.set(interactionId, { requestId, resolve })
+  try {
+    send({ type: 'interaction_request', request_id: requestId, interaction_id: interactionId,
+      schema, timeout_seconds: 120 })
+    return await promise
+  } finally {
+    signal.removeEventListener('abort', abort)
+    approvals.delete(interactionId)
+  }
+}
+
 /** 本进程累计处理的 execute 次数（验证常驻复用）。 */
 let executions = 0
 let shuttingDown = false
@@ -47,21 +67,20 @@ function normalizeOutputs(contract, rawOutputs) {
     const has = rawOutputs != null && Object.prototype.hasOwnProperty.call(rawOutputs, port.id)
     if (!has) {
       if (port.required) {
-        throw new Error(`缺少必需输出端口 ${port.id}`)
+        throw Object.assign(new Error(`缺少必需输出端口 ${port.id}`), { code: 'INVALID_OUTPUT' })
       }
       continue
     }
     const raw = rawOutputs[port.id]
-    if (port.data_type === 'file' || port.data_type === 'image' || port.data_type === 'video' || port.data_type === 'audio') {
-      const isStaged = raw != null && typeof raw === 'object' && typeof raw.staged_file === 'string'
-      const isAssetRef = raw != null && typeof raw === 'object' && typeof raw.asset_id === 'string'
-      if (!isStaged && !isAssetRef) {
-        throw new Error(`媒体端口 ${port.id} 必须返回 StagedFile（staged_file 相对输出目录）或 AssetRef（asset_id）`)
-      }
-      outputs[port.id] = [wrapValue(port, raw)]
-      continue
-    }
     const values = Array.isArray(raw) ? raw : [raw]
+    if (['file', 'image', 'video', 'audio'].includes(port.data_type)) {
+      if (port.dimension === 'single' && values.length !== 1) throw new Error('单文件端口只能交付一个文件')
+      for (const value of values) {
+        if (typeof value?.staged_file !== 'string' && typeof value?.asset_id !== 'string') {
+          throw new Error('媒体端口 ' + port.id + ' 必须返回 StagedFile 或 AssetRef')
+        }
+      }
+    }
     outputs[port.id] = values.map((value) => wrapValue(port, value))
   }
   return outputs
@@ -69,20 +88,21 @@ function normalizeOutputs(contract, rawOutputs) {
 
 async function handleExecute(message) {
   const requestId = message.request_id
-  if (cancelled.has(requestId)) {
-    send({ type: 'cancelled', request_id: requestId })
-    return
-  }
-
   const entry = message.binding && message.binding.entry
   if (typeof entry !== 'string' || !entry) {
     fail(requestId, 'INVALID_BINDING', 'execute.binding.entry 缺失')
     return
   }
 
+  // 网关报错可能回显 Authorization。只处理本次调用的响应内容，不修改协议字段。
+  const secret = message.context?.secrets?.KEMO_GATEWAY_API_KEY?.trim()
+  const redact = value => {
+    if (typeof value !== 'string' || !secret) return value
+    return value.replaceAll(secret, '[redacted]')
+  }
   const log = (level, text, data) => {
     if (shuttingDown) return
-    send({ type: 'log', request_id: requestId, level, message: text, ...(data === undefined ? {} : { data }) })
+    send({ type: 'log', request_id: requestId, level, message: redact(text), ...(data === undefined ? {} : { data }) })
   }
 
   executions += 1
@@ -101,16 +121,21 @@ async function handleExecute(message) {
     return
   }
 
+  const controller = new AbortController()
+  running.set(requestId, controller)
   try {
     const raw = await handler({
+      args: message.binding.args ?? [],
+      signal: controller.signal,
       inputs: message.inputs ?? {},
+      outputsContract: message.outputs_contract ?? [],
       config: message.config ?? {},
       config_inputs: message.config_inputs ?? {},
       context: message.context ?? {},
       log,
-      // 明确不提供 interact：网关调用不应依赖人工交互。
+      interact: schema => interact(requestId, schema, controller.signal),
     })
-    if (cancelled.has(requestId)) {
+    if (controller.signal.aborted) {
       send({ type: 'cancelled', request_id: requestId })
       return
     }
@@ -127,13 +152,22 @@ async function handleExecute(message) {
     if (structured && raw.control != null) {
       result.control = raw.control
     }
+    // 探活失败的 HTTP 响应文本也可能由服务端回显，不能原样进入节点记录。
+    for (const values of Object.values(result.outputs)) {
+      for (const item of values) {
+        if (typeof item.value?.error === 'string') item.value.error = redact(item.value.error)
+      }
+    }
     send(result)
   } catch (error) {
-    if (cancelled.has(requestId)) {
+    if (controller.signal.aborted) {
       send({ type: 'cancelled', request_id: requestId })
       return
     }
-    fail(requestId, 'INTERNAL_ERROR', error && error.message ? error.message : String(error))
+    const code = error?.code === 'INVALID_OUTPUT' ? 'INVALID_OUTPUT' : 'INTERNAL_ERROR'
+    fail(requestId, code, redact(error && error.message ? error.message : String(error)))
+  } finally {
+    running.delete(requestId)
   }
 }
 
@@ -154,25 +188,35 @@ rl.on('line', (line) => {
     case 'execute':
       void handleExecute(message)
       break
+    case 'interaction_response': {
+      const approval = approvals.get(message.interaction_id)
+      if (approval && approval.requestId === message.request_id) approval.resolve(message.decision)
+      break
+    }
     case 'cancel':
-      cancelled.add(message.request_id)
+      running.get(message.request_id)?.abort()
       break
     case 'shutdown':
       shuttingDown = true
+      for (const job of running.values()) job.abort()
       send({ type: 'shutdown_ack' })
-      process.exit(0)
+      rl.close()
+      process.stdin.unref()
       break
     default:
       break
   }
 })
 
-rl.on('close', () => process.exit(0))
+rl.on('close', () => {
+  for (const job of running.values()) job.abort()
+  shuttingDown = true
+})
 
 send({
   type: 'hello',
   protocol: PROTOCOL,
   executor: EXECUTOR,
   languages: ['javascript'],
-  capabilities: { streaming: false, cancel: true, interaction: false, artifacts: false, resume: false, resident: true },
+  capabilities: { streaming: false, cancel: true, interaction: true, artifacts: false, resume: false, resident: true },
 })

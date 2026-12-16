@@ -8,7 +8,7 @@
  * model / model_version / score_semantics / results[{rank,document_id,index,relevance_score,document?}]。
  * top_n 默认 3，return_documents 默认 true —— 下游通常需要文档原文做后续生成。
  */
-const { rerankDocuments, normalizeBaseUrl } = require('../lib/kemo-gateway-http')
+const { rerankDocuments, gatewayConnection } = require('../lib/kemo-gateway-http')
 
 function firstValue(inputs, port) {
   const values = inputs && inputs[port]
@@ -33,20 +33,13 @@ module.exports = async function rerank({ inputs = {}, config = {}, config_inputs
   if (documents.length === 0) throw new Error('输入端口 documents 需要至少一段非空候选文档')
 
   const modelConfig = configInputs && typeof configInputs.model === 'object' && configInputs.model ? configInputs.model : {}
-  const secrets = context && typeof context.secrets === 'object' && context.secrets ? context.secrets : {}
-  const baseUrl = normalizeBaseUrl(modelConfig.base_url || config.base_url)
-  if (!baseUrl) throw new Error('缺少 Kemo Gateway 地址：请在「模型配置」节点填写 base_url')
+  const { baseUrl, apiKey } = gatewayConnection(context, config, modelConfig)
   const model =
     (typeof config.model === 'string' && config.model.trim()) ||
     (typeof modelConfig.model === 'string' && modelConfig.model.trim()) ||
     ''
   if (!model) throw new Error('缺少模型 ID：请在节点或「模型配置」节点填写 model')
-  const apiKey =
-    (typeof modelConfig.api_key === 'string' && modelConfig.api_key) ||
-    (typeof config.api_key === 'string' && config.api_key) ||
-    secrets.KEMO_GATEWAY_API_KEY ||
-    secrets.KEMO_MODEL_API_KEY ||
-    ''
+
 
   const topN =
     Number.isInteger(config.top_n) && config.top_n > 0

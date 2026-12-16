@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "id": "kemo.builtin.document-tools",
+  "version": "0.1.0",
+  "display": { "name": "文档研读", "description": "Word 转换、公开文献检索与方案导出。", "category": "builtin" },
+  "compat": { "kemo": ">=0.1.0 <1.0.0" },
+  "dependencies": [{ "ref": "kemo.builtin.media-tools/node-executor", "version": "^0.1.0" }],
+  "permissions": ["workspace.read", "workspace.write", "process.spawn", "network"],
+  "resources": { "memory_mb": 256, "network": true },
+  "contributions": [
+    {
+      "kind": "module",
+      "id": "word_markdown",
+      "display": { "name": "Word 转 Markdown", "description": "用本机 Pandoc 读取 .docx 正文和表格，不做图片 OCR。" },
+      "module_type": "script",
+      "contract": {
+        "ports": {
+          "inputs": [{ "id": "source", "label": "Word", "data_type": "file", "dimension": "single" }],
+          "outputs": [
+            { "id": "text", "label": "正文", "data_type": "string", "dimension": "single" },
+            { "id": "file", "label": "原文 MD", "data_type": "file", "dimension": "single" }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor", "executor": "kemo.builtin.media-tools/node-executor",
+        "entry": "modules/word-markdown.js", "timeout_seconds": 35
+      }
+    },
+    {
+      "kind": "module",
+      "id": "literature",
+      "display": { "name": "检索公开文献", "description": "确认关键词后查询 OpenAlex，仅使用带摘要的未撤稿文献。" },
+      "module_type": "script",
+      "contract": {
+        "ports": {
+          "inputs": [{ "id": "analysis", "label": "初步结论", "data_type": "string", "dimension": "single" }],
+          "outputs": [
+            { "id": "evidence", "label": "核查材料", "data_type": "string", "dimension": "single" },
+            { "id": "sources", "label": "来源", "data_type": "object", "dimension": "single" }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor", "executor": "kemo.builtin.media-tools/node-executor",
+        "entry": "modules/literature.js", "timeout_seconds": 630
+      }
+    },
+    {
+      "kind": "module",
+      "id": "proposal",
+      "display": { "name": "导出新方案", "description": "把方案和本次实际检索到的文献链接写入 Markdown。" },
+      "module_type": "output",
+      "contract": {
+        "ports": {
+          "inputs": [
+            { "id": "text", "label": "方案", "data_type": "string", "dimension": "single" },
+            { "id": "sources", "label": "来源", "data_type": "object", "dimension": "single" }
+          ],
+          "outputs": [{ "id": "file", "label": "方案 MD", "data_type": "file", "dimension": "single" }]
+        }
+      },
+      "implementation": {
+        "type": "executor", "executor": "kemo.builtin.media-tools/node-executor",
+        "entry": "modules/proposal.js", "timeout_seconds": 15
+      }
+    }
+  ]
+}

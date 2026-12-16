@@ -7,7 +7,7 @@
 module.exports = async function assetInput({ config, log }) {
   const assetId = config && config.asset_id
   if (typeof assetId !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(assetId)) {
-    throw new Error('请先通过扩展面板上传资产，或在节点配置中填写合法的 asset_id（sha256:…）')
+    throw new Error('请先在输入节点的右侧面板选择并上传文件。')
   }
   const reference = { asset_id: assetId }
   if (config.file_name) reference.file_name = String(config.file_name)

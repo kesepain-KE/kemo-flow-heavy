@@ -137,6 +137,7 @@ async function handleExecute(message) {
   try {
     const raw = await handler({
       inputs: message.inputs ?? {},
+      attempt: message.attempt ?? 1,
       config: message.config ?? {},
       config_inputs: message.config_inputs ?? {},
       context: message.context ?? {},

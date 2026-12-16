@@ -108,6 +108,7 @@
         const assetBox = document.getElementById('asset')
         const status = document.getElementById('status')
         const statusText = document.getElementById('status-text')
+        let word = false
         let connected = false
         let requestSeq = 0
         let config = {}
@@ -134,12 +135,20 @@
           const assetId = typeof config.asset_id === 'string' ? config.asset_id : ''
           if (!assetId) {
             assetBox.className = 'empty'
-            assetBox.textContent = '尚未绑定资产：上传后会写入节点配置并立即预览。'
+            assetBox.textContent = word
+              ? '仅限 .docx。转换在本机完成，正文会发送给所选模型。'
+              : '尚未绑定资产：上传后会写入节点配置并立即预览。'
             resize()
             return
           }
           const name = typeof config.file_name === 'string' && config.file_name ? config.file_name : assetId
           const mime = typeof config.mime_type === 'string' && config.mime_type ? config.mime_type : 'application/octet-stream'
+          if (word) {
+            assetBox.className = 'asset'
+            assetBox.textContent = /[.]docx$/i.test(name) ? name : '请另存为 .docx 后重新选择。'
+            resize()
+            return
+          }
           const size = typeof config.size_bytes === 'number' ? `${config.size_bytes} B` : '大小未知'
           const contentUrl = `/api/assets/${encodeURIComponent(assetId)}/content?mime=${encodeURIComponent(mime)}`
           const isImage = mime.startsWith('image/')
@@ -172,6 +181,8 @@
           const data = event.data
           if (!data || data.protocol !== PROTOCOL) return
           if (data.type === 'init') {
+            word = data.context?.node?.module_ref === 'kemo.builtin.media-tools/word_input'
+            if (word) uploadButton.textContent = '选择 Word 文档'
             config = (data.context && data.context.config) || {}
             ready()
           } else if (data.type === 'config_changed') {
@@ -198,7 +209,7 @@
           setStatus('等待选择文件…', 'ok')
           send('action', {
             action: 'request_asset_upload',
-            args: { accept: 'image/*,audio/*,video/*,application/pdf' },
+            args: { accept: word ? '.docx' : 'image/*,audio/*,video/*,application/pdf' },
             request_id: `upload-${requestSeq}`,
           })
         })

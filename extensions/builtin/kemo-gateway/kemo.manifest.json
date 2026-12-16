@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "id": "kemo.builtin.kemo-gateway",
-  "version": "0.2.0",
+  "version": "0.5.1",
   "display": {
-    "name": "KEMO Gateway 官方通道（内置）",
+    "name": "KEMO Gateway",
     "description": "KEMO-FLOW-HEAVY 独占模型通道：通过注册的「官方 API 适配器 + Agent 运行器 + 进程执行器」接入 KEMO 系列项目共用的 Kemo Gateway（Kemo Protocol 2.0）。网关地址与密钥只由宿主注入；节点不能携带或覆盖凭据，模型目录来自网关实时目录。核心框架不含任何 KEMO 协议或供应商硬编码。",
     "icon": "model",
     "category": "builtin",
@@ -23,6 +23,7 @@
     "workspace.write",
     "network",
     "process.spawn",
+    "tools.invoke",
     "secrets.read"
   ],
   "resources": {
@@ -46,7 +47,7 @@
       "capabilities": {
         "streaming": false,
         "cancel": true,
-        "interaction": false,
+        "interaction": true,
         "artifacts": false,
         "resume": false,
         "resident": true
@@ -108,6 +109,11 @@
             "title": "系统提示词",
             "default": "你是通过 KEMO Gateway 调用的助手。"
           },
+          "reasoning_effort": {
+            "type": "string",
+            "title": "思考程度",
+            "enum": ["default", "none", "low", "medium", "high"]
+          },
           "temperature": {
             "type": "number",
             "title": "温度（可选，显式设置才会发送）",
@@ -152,7 +158,7 @@
             "id": "model",
             "label": "模型配置",
             "module_type": "api_config",
-            "required": true
+            "required": false
           }
         ]
       },
@@ -174,7 +180,7 @@
               "model": {
                 "type": "string",
                 "title": "模型 ID（可选）",
-                "description": "留空时使用左侧「API 配置」节点的 model；网关模型目录可通过探活模块或 /api/models/probe 查看。",
+                "description": "选择工作台网关的对话模型；兼容旧版模型连线。",
                 "x-ui-widget": "text"
               },
               "system": {
@@ -183,10 +189,14 @@
                 "default": "你是通过 KEMO Gateway 调用的助手。",
                 "x-ui-widget": "textarea"
               },
+              "reasoning_effort": {
+                "type": "string",
+                "title": "思考程度",
+                "enum": ["default", "none", "low", "medium", "high"]
+              },
               "temperature": {
                 "type": "number",
                 "title": "温度",
-                "default": 0.7,
                 "minimum": 0,
                 "maximum": 2
               },
@@ -239,9 +249,206 @@
       ]
     },
     {
+      "kind": "agent_runtime",
+      "id": "pi",
+      "display": {
+        "name": "Pi"
+      },
+      "execution": {
+        "executor": "kemo.builtin.kemo-gateway/gateway-executor",
+        "entry": "agent/cli.js",
+        "args": [
+          "pi"
+        ]
+      },
+      "capabilities": {
+        "tool_use": "supported",
+        "interaction": "supported",
+        "resume": "unsupported",
+        "multimodal": "unsupported"
+      }
+    },
+    {
+      "kind": "agent_runtime",
+      "id": "claude-code",
+      "display": {
+        "name": "Claude Code"
+      },
+      "execution": {
+        "executor": "kemo.builtin.kemo-gateway/gateway-executor",
+        "entry": "agent/cli.js",
+        "args": [
+          "claude-code"
+        ]
+      },
+      "capabilities": {
+        "tool_use": "supported",
+        "interaction": "supported",
+        "resume": "unsupported",
+        "multimodal": "unsupported"
+      }
+    },
+    {
+      "kind": "agent_runtime",
+      "id": "dsh",
+      "display": {
+        "name": "DSH"
+      },
+      "execution": {
+        "executor": "kemo.builtin.kemo-gateway/gateway-executor",
+        "entry": "agent/cli.js",
+        "args": [
+          "dsh"
+        ]
+      },
+      "capabilities": {
+        "tool_use": "supported",
+        "interaction": "supported",
+        "resume": "unsupported",
+        "multimodal": "unsupported"
+      }
+    },
+    {
+      "kind": "agent_runtime",
+      "id": "codex",
+      "display": {
+        "name": "Codex"
+      },
+      "execution": {
+        "executor": "kemo.builtin.kemo-gateway/gateway-executor",
+        "entry": "agent/cli.js",
+        "args": [
+          "codex"
+        ]
+      },
+      "capabilities": {
+        "tool_use": "supported",
+        "interaction": "supported",
+        "resume": "unsupported",
+        "multimodal": "unsupported"
+      }
+    },
+    {
+      "kind": "module",
+      "id": "gateway_agent",
+      "display": {
+        "name": "智能体",
+        "description": "选择智能体，通过 KEMO 网关推理，授权后由智能体调用原生工具。"
+      },
+      "module_type": "agent",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "text_in",
+              "label": "任务输入",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            },
+            {
+              "id": "source",
+              "label": "参考文件",
+              "data_type": "file",
+              "dimension": "single",
+              "required": false
+            },
+            {
+              "id": "sources",
+              "label": "参考文件组",
+              "data_type": "file",
+              "dimension": "list",
+              "required": false
+            }
+          ],
+          "outputs": [
+            {
+              "id": "text",
+              "label": "执行结果",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            },
+            {
+              "id": "file",
+              "label": "交付文件",
+              "data_type": "file",
+              "dimension": "single",
+              "required": false
+            },
+            {
+              "id": "files",
+              "label": "交付文件组",
+              "data_type": "file",
+              "dimension": "list",
+              "required": false
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "agent_runtime",
+        "runtime": "kemo.builtin.kemo-gateway/pi",
+        "runtime_choices": {
+          "Pi": "kemo.builtin.kemo-gateway/pi",
+          "Claude Code": "kemo.builtin.kemo-gateway/claude-code",
+          "DSH": "kemo.builtin.kemo-gateway/dsh",
+          "Codex": "kemo.builtin.kemo-gateway/codex"
+        }
+      },
+      "limits": {
+        "timeout_seconds": 600
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "智能体设置",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "model": {
+                "type": "string",
+                "title": "模型"
+              },
+              "reasoning_effort": {
+                "type": "string",
+                "title": "思考程度",
+                "enum": [
+                  "default",
+                  "none",
+                  "low",
+                  "medium",
+                  "high"
+                ]
+              },
+              "system": {
+                "type": "string",
+                "title": "任务指令",
+                "x-ui-widget": "textarea"
+              },
+              "delivery": {
+                "type": "string",
+                "title": "交付方式",
+                "enum": ["auto", "named", "text"],
+                "default": "auto"
+              },
+              "output_file": {
+                "type": "string",
+                "title": "交付文件名",
+                "description": "可省略扩展名。存在多种匹配格式时，运行中选择。"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
       "kind": "module",
       "id": "gateway_probe",
       "display": {
+        "tags": ["runtime-only"],
         "name": "Kemo Gateway 探活",
         "description": "调用注册的 Kemo Gateway 适配器列出网关键视角下的模型目录并测量延迟；可独立在工作流中使用。"
       },
@@ -295,7 +502,7 @@
       "id": "gateway_embedding",
       "display": {
         "name": "Kemo Gateway 向量化",
-        "description": "脚本模块：文本 → Kemo Protocol 2.0 POST /model/embeddings 向量；模型与密钥来自「模型配置」节点，输出向量空间 ID、维度与向量数组。"
+        "description": "脚本模块：文本 → Kemo Protocol 2.0 POST /model/embeddings 向量；模型在节点选择，连接由工作台提供，输出向量空间 ID、维度与向量数组。"
       },
       "module_type": "script",
       "contract": {
@@ -324,7 +531,7 @@
             "id": "model",
             "label": "模型配置",
             "module_type": "api_config",
-            "required": true
+            "required": false
           }
         ]
       },
@@ -348,7 +555,7 @@
               "model": {
                 "type": "string",
                 "title": "模型 ID（可选）",
-                "description": "留空时使用「模型配置」节点的 model；目录可用探活模块或 /api/models/probe 查看。",
+                "description": "选择工作台网关的向量模型。",
                 "x-ui-widget": "text"
               },
               "input_type": {
@@ -424,7 +631,7 @@
             "id": "model",
             "label": "模型配置",
             "module_type": "api_config",
-            "required": true
+            "required": false
           }
         ]
       },
@@ -448,7 +655,7 @@
               "model": {
                 "type": "string",
                 "title": "模型 ID（可选）",
-                "description": "留空时使用「模型配置」节点的 model。",
+                "description": "选择工作台网关的重排模型。",
                 "x-ui-widget": "text"
               },
               "top_n": {

@@ -32,7 +32,7 @@
       "capabilities": {
         "streaming": false,
         "cancel": true,
-        "interaction": false,
+        "interaction": true,
         "artifacts": true,
         "resume": false
       }
@@ -109,6 +109,24 @@
           "priority": 40
         }
       ]
+    },
+    {
+      "kind": "module",
+      "id": "word_input",
+      "display": { "name": "选择 Word", "description": "上传 .docx，工作流仅保存本地资产引用。" },
+      "module_type": "input",
+      "contract": {
+        "ports": {
+          "inputs": [],
+          "outputs": [{ "id": "file", "label": "Word", "data_type": "file", "dimension": "single" }]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.builtin.media-tools/node-executor",
+        "entry": "modules/asset-input.js"
+      },
+      "ui": [{ "mount": "inspector", "kind": "component", "title": "Word 文档", "entry": "ui/asset-panel.html" }]
     },
     {
       "kind": "module",
