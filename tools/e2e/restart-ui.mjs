@@ -82,9 +82,19 @@ try {
   host = await startHost(data, { restartPort, runtime: 'auto_resume = false\n' })
   assert.equal((await c.api('runs/active')).runs.length, 0)
   await page.reload()
-  // 刷新后默认选中最新子运行；显式切回被中断的父运行，避免依赖选项卡渲染顺序。
-  await page.waitForSelector(`.header .tab-badge[title="${manual}"]`)
-  await page.click(`.header .tab-badge[title="${manual}"]`)
+  await page.waitForFunction(() => document.querySelector('.connection')?.textContent === '已连接')
+  // 刷新后默认展示最新子运行；通过运行历史显式打开被中断的父运行。
+  await page.click('.history-toggle')
+  await page.waitForFunction(id => [...document.querySelectorAll('.run-history-open')]
+    .some(item => item.querySelector('.run-history-id')?.textContent.startsWith(id.slice(0, 26))), {}, manual)
+  const historyItems = await page.$$('.run-history-item')
+  for (const item of historyItems) {
+    const text = await item.evaluate(el => el.textContent)
+    if (text.includes(manual.slice(0, 26))) {
+      await item.$eval('.run-history-open', el => el.click())
+      break
+    }
+  }
   await observe(manual, 'interrupted')
   await page.waitForSelector('.recovery-note button')
   assert.match(await page.$eval('.recovery-note', el => el.textContent), /已关闭自动恢复/)
