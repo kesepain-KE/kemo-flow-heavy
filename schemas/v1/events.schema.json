@@ -97,7 +97,22 @@
                   "properties": {
                     "workflow_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
                     "revision": { "type": "integer", "minimum": 1 },
-                    "definition_hash": { "type": "string", "maxLength": 128 }
+                    "definition_hash": { "type": "string", "maxLength": 128 },
+                    "trigger": { "enum": ["manual", "resume"] },
+                    "parent_run_id": { "$ref": "./common.schema.json#/$defs/OpaqueId" },
+                    "automatic": { "type": "boolean" },
+                    "resumed_nodes": { "type": "array", "items": { "$ref": "./common.schema.json#/$defs/OpaqueId" } },
+                    "skipped_nodes": { "type": "array", "items": { "$ref": "./common.schema.json#/$defs/OpaqueId" } },
+                    "restart": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["version", "eligible", "depth"],
+                      "properties": {
+                        "version": { "const": 1 },
+                        "eligible": { "type": "boolean" },
+                        "depth": { "type": "integer", "minimum": 0 }
+                      }
+                    }
                   }
                 }
               }

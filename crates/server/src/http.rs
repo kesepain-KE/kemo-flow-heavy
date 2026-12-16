@@ -1,5 +1,9 @@
 //! HTTP 层：路由、状态、错误映射与后台运行任务。
 
+mod auth;
+mod recovery;
+mod timers;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -18,10 +22,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::Semaphore;
 use tokio::time::sleep;
 use tokio_util::io::ReaderStream;
-use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
-use crate::market::{self, MarketError, MarketErrorKind};
+use crate::packages::{self, PackageError, PackageErrorKind};
 use kemo_contracts::data::{DataType, DataValue, Dimension, Port};
 use kemo_contracts::events::{Envelope, EventType, NodeState, RunState};
 use kemo_contracts::executor::ExecutionContext;
@@ -29,7 +32,7 @@ use kemo_contracts::ids::{OpaqueId, PackageId, QualifiedRef};
 use kemo_contracts::{EVENTS_PROTOCOL, EXECUTOR_PROTOCOL, UI_BRIDGE_PROTOCOL};
 use kemo_runtime::cache::{CachedNodeOutput, NodeCacheStore};
 use kemo_runtime::cas::ContentStore;
-use kemo_runtime::engine::{interpreter_for, Engine, ResumeSeed, RunOptions};
+use kemo_runtime::engine::{Engine, ResumeSeed, RunOptions};
 use kemo_runtime::error::RuntimeError;
 use kemo_runtime::executor::{
     CancelFlag, ExecutionSpec, ExecutorEvent, ExecutorManager, PendingInteractions,
@@ -39,16 +42,21 @@ use kemo_runtime::gateway_policy::{
     GatewayPolicyConfig, GatewayPolicyError, GATEWAY_PACKAGE, GATEWAY_PROTOCOL,
     GATEWAY_WIRE_VERSION,
 };
-use kemo_runtime::persistence::{now_rfc3339, AssetRecord, NodeRunRecord, Store};
+use kemo_runtime::persistence::resources::{Content, ResourceEdit};
+use kemo_runtime::persistence::{
+    now_rfc3339, ArtifactTarget, AssetRecord, NodeRunRecord, RunSummary, Store,
+};
 use kemo_runtime::registry::Registry;
 use kemo_runtime::scheduler::ModuleGovernor;
 use kemo_runtime::workflow::{resolve, ResolvedWorkflow, WorkflowDocument};
-use kemo_runtime::{RuntimePaths, FRAMEWORK_VERSION};
+use kemo_runtime::{AppConfig, RuntimePaths, FRAMEWORK_VERSION};
 
 #[derive(Clone)]
 struct RegistryState {
     registry: Arc<Registry>,
     governor: Arc<ModuleGovernor>,
+    // 与注册表一起发布。旧任务只能归还到旧池，最后一个快照释放时回收进程。
+    executors: ExecutorManager,
     // 跨代共享，所有旧快照释放之前不允许移动包文件或改变并发上限。
     usage: Arc<()>,
 }
@@ -61,15 +69,15 @@ impl std::ops::Deref for RegistryState {
 }
 
 impl RegistryState {
-    fn publish(&mut self, next: Registry) -> Result<Value, MarketError> {
+    fn publish(&mut self, next: Registry) -> Result<Value, PackageError> {
         let busy = Arc::strong_count(&self.usage) > 1;
         let governor = if busy {
             for record in &self.packages {
                 if next.package(&record.manifest.id).is_none_or(|p| {
                     p.root != record.root || p.manifest.version != record.manifest.version
                 }) {
-                    return Err(MarketError::new(
-                        MarketErrorKind::Conflict,
+                    return Err(PackageError::new(
+                        PackageErrorKind::Conflict,
                         "任务运行期间不能更换包来源或版本",
                     ));
                 }
@@ -80,8 +88,8 @@ impl RegistryState {
                         != module.meta.limits.as_ref().and_then(|l| l.max_concurrency)
                 });
                 if changed {
-                    return Err(MarketError::new(
-                        MarketErrorKind::Conflict,
+                    return Err(PackageError::new(
+                        PackageErrorKind::Conflict,
                         "任务运行期间不能移除模块或修改并发上限",
                     ));
                 }
@@ -93,6 +101,7 @@ impl RegistryState {
         let result = json!({"extensions":next.snapshot_json(),"governor":{"limited_modules":governor.limited_modules()}});
         self.registry = Arc::new(next);
         self.governor = governor;
+        self.executors = self.executors.with_fresh_pool();
         Ok(result)
     }
 }
@@ -107,6 +116,10 @@ pub struct AppState {
     pub cas: Arc<ContentStore>,
     pub executors: ExecutorManager,
     pub schemas_dir: PathBuf,
+    static_dir: PathBuf,
+    auth: auth::WebAuth,
+    auto_resume: bool,
+    max_parallel: usize,
     /// 正在运行的任务（run_id → 取消旗标）。
     pub running: Mutex<HashMap<String, CancelFlag>>,
     /// 交互应答表（interaction_id → 决策通道）。
@@ -145,6 +158,21 @@ pub type SharedState = Arc<AppState>;
 
 impl AppState {
     pub fn new(paths: RuntimePaths) -> Result<Self, RuntimeError> {
+        let config = AppConfig::load(&paths.repo_root, None, Default::default())
+            .map_err(|e| RuntimeError::Engine(e.to_string()))?;
+        Self::with_config(paths, &config)
+    }
+
+    pub fn with_config(paths: RuntimePaths, config: &AppConfig) -> Result<Self, RuntimeError> {
+        config
+            .validate_web()
+            .map_err(|e| RuntimeError::Engine(e.to_string()))?;
+        let gateway_policy = Arc::new(
+            config
+                .validate_host()
+                .map_err(|e| RuntimeError::Engine(e.to_string()))?,
+        );
+        let gateway_api_key = config.gateway_key().map(str::to_owned);
         for dir in [
             paths.data_dir.clone(),
             paths.workflows_dir(),
@@ -154,27 +182,11 @@ impl AppState {
         ] {
             std::fs::create_dir_all(&dir).map_err(|error| RuntimeError::io(&dir, error))?;
         }
+        let lease = packages::lease(&paths, true).map_err(|e| RuntimeError::Engine(e.message))?;
+        let registry = Registry::from_config(&paths, config)?;
         let store = Store::open(&paths.database_path())?;
-        let gateway_policy = GatewayPolicyConfig::load_from_env().map_err(|error| {
-            RuntimeError::Engine(format!("KEMO Gateway 独占策略配置无效：{error}"))
-        })?;
-        let gateway_policy = Arc::new(gateway_policy);
-        let gateway_api_key = if gateway_policy.is_enforced() {
-            // 独占模式：密钥只来自宿主环境，缺失时启动失败（不做静默降级）。
-            Some(
-                kemo_runtime::gateway_policy::gateway_api_key_from_env().ok_or_else(|| {
-                    RuntimeError::Engine(
-                        "KEMO Gateway 独占模式缺少 KEMO_GATEWAY_API_KEY：请先配置网关密钥"
-                            .to_string(),
-                    )
-                })?,
-            )
-        } else {
-            kemo_runtime::gateway_policy::gateway_api_key_from_env()
-        };
-        let lease = market::lease(&paths, true).map_err(|e| RuntimeError::Engine(e.message))?;
-        let registry = Registry::build(&paths, &gateway_policy)?;
         let governor = Arc::new(ModuleGovernor::from_registry(&registry));
+        let executors = ExecutorManager::from_config(config);
         let cas = Arc::new(ContentStore::new(paths.cas_dir()));
         let schemas_dir = paths.repo_root.join("schemas").join("v1");
         let gateway_catalog = Arc::new(GatewayCatalogService::new(
@@ -186,18 +198,23 @@ impl AppState {
             registry: RwLock::new(RegistryState {
                 registry: Arc::new(registry),
                 governor,
+                executors: executors.with_fresh_pool(),
                 usage: Arc::new(()),
             }),
             _lease: lease,
             changes: Mutex::new(()),
             store: Arc::new(Mutex::new(store)),
             cas,
-            executors: ExecutorManager::default(),
+            executors,
+            static_dir: config.server.static_dir.clone(),
+            auth: auth::WebAuth::new(config),
+            auto_resume: config.runtime.auto_resume,
+            max_parallel: config.runtime.max_parallel,
             schemas_dir,
             running: Mutex::new(HashMap::new()),
             interactions: PendingInteractions::new(),
-            asset_quota_bytes: asset_quota_from_env(),
-            run_permits: Arc::new(Semaphore::new(run_concurrency_from_env())),
+            asset_quota_bytes: config.runtime.asset_quota_bytes,
+            run_permits: Arc::new(Semaphore::new(config.runtime.max_concurrent_runs)),
 
             gateway_policy,
             gateway_api_key,
@@ -206,29 +223,8 @@ impl AppState {
     }
 }
 
-/// 资产库默认配额：512 MiB；可用 `KEMO_ASSET_QUOTA_BYTES` 覆盖。
-const DEFAULT_ASSET_QUOTA_BYTES: u64 = 512 * 1024 * 1024;
-
-fn asset_quota_from_env() -> u64 {
-    std::env::var("KEMO_ASSET_QUOTA_BYTES")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_ASSET_QUOTA_BYTES)
-}
-
 fn asset_quota_exceeded(used: u64, incoming: u64, quota: u64) -> bool {
     used.saturating_add(incoming) > quota
-}
-
-/// 全局运行并发默认上限：4；可用 `KEMO_MAX_CONCURRENT_RUNS` 覆盖（下限 1）。
-const DEFAULT_RUN_CONCURRENCY: usize = 4;
-
-fn run_concurrency_from_env() -> usize {
-    std::env::var("KEMO_MAX_CONCURRENT_RUNS")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_RUN_CONCURRENCY)
-        .max(1)
 }
 
 /// 统一 API 错误。
@@ -239,6 +235,13 @@ pub struct ApiError {
     message: String,
     details: Option<Value>,
 }
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+impl std::error::Error for ApiError {}
 
 impl ApiError {
     fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
@@ -271,6 +274,7 @@ impl ApiError {
 impl From<RuntimeError> for ApiError {
     fn from(error: RuntimeError) -> Self {
         match error {
+            RuntimeError::Resource(message) => Self::conflict("resource_conflict", message),
             RuntimeError::NotFound(message) => Self::not_found(message),
             RuntimeError::InvalidWorkflow(problems) => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -334,24 +338,27 @@ impl From<GatewayPolicyError> for ApiError {
 
 type ApiResult<T = Json<Value>> = Result<T, ApiError>;
 
+#[cfg(windows)]
+mod local_export;
+
 /// 构建路由。
 pub fn router(state: SharedState) -> Router {
     let api = Router::new()
-        .route("/api/health", get(health))
         .route("/api/contracts/versions", get(contract_versions))
         .route("/api/schemas/{name}", get(get_schema))
         .route("/api/extensions", get(list_extensions))
         .route("/api/extensions/reload", post(reload_extensions))
         .route("/api/models", get(list_models))
         .route("/api/models/probe", post(probe_model))
-        .route("/api/market", get(list_market))
-        .route("/api/market/plan", post(plan_market))
-        .route("/api/market/install", post(install_from_market))
-        .route("/api/market/uninstall", post(uninstall_package))
+        .route("/api/packages/plan", post(plan_packages))
+        .route("/api/packages/install", post(install_packages))
+        .route("/api/packages/uninstall", post(uninstall_package))
         .route(
             "/api/packages/{package_id}/ui/{*path}",
             get(serve_package_ui),
         )
+        .route("/api/resources", get(list_resources).post(edit_resources))
+        .route("/api/resources/export", post(export_resources))
         .route("/api/workflows", get(list_workflows).post(create_workflow))
         .route(
             "/api/workflows/{id}",
@@ -360,9 +367,13 @@ pub fn router(state: SharedState) -> Router {
                 .delete(delete_workflow),
         )
         .route("/api/workflows/{id}/validate", post(validate_workflow))
+        .route("/api/workflows/{id}/artifacts", get(workflow_artifacts))
+        .route("/api/artifacts/trash", post(set_artifact_trash))
+        .route("/api/workflows/{id}/timer", get(timers::status))
         .route("/api/workflows/{id}/runs", post(create_run))
         .route("/api/workflows/{id}/invoke", post(invoke_workflow))
         .route("/api/runs", get(list_runs))
+        .route("/api/runs/active", get(active_runs))
         .route("/api/runs/{id}", get(get_run))
         .route("/api/runs/{id}/nodes", get(get_run_nodes))
         .route("/api/runs/{id}/events", get(get_run_events))
@@ -377,34 +388,31 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/assets/{id}", get(get_asset).delete(delete_asset))
         .route("/api/assets/{id}/content", get(get_asset_content))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
-        .with_state(state.clone())
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any),
-        );
+        .with_state(state.clone());
+    let api = auth::protect(api, &state)
+        .merge(auth::routes(&state))
+        .route("/api/health", get(health));
 
     // 已构建前端时提供静态托管（Web 形态）。
     // 默认托管 `apps/studio/dist`；可用 KEMO_STATIC_DIR 指向其他构建产物。
-    let dist = std::env::var_os("KEMO_STATIC_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            state
-                .paths
-                .repo_root
-                .join("apps")
-                .join("studio")
-                .join("dist")
-        });
-    if dist.join("index.html").is_file() {
+    let dist = &state.static_dir;
+    let app = if dist.join("index.html").is_file() {
         let index = dist.join("index.html");
         tracing::info!(dir = %dist.display(), "serving studio static bundle");
-        api.fallback_service(ServeDir::new(&dist).not_found_service(ServeFile::new(index)))
+        api.fallback_service(ServeDir::new(dist).not_found_service(ServeFile::new(index)))
     } else {
         tracing::warn!(dir = %dist.display(), "studio static bundle not found; API only");
         api
-    }
+    };
+    app.layer(axum::middleware::map_response(
+        |mut response: Response| async move {
+            response.headers_mut().insert(
+                header::X_FRAME_OPTIONS,
+                HeaderValue::from_static("SAMEORIGIN"),
+            );
+            response
+        },
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -474,6 +482,7 @@ async fn list_models(State(state): State<SharedState>) -> ApiResult {
             "protocol_version": GATEWAY_WIRE_VERSION,
             "package": GATEWAY_PACKAGE,
             "official_package_verified": gateway_verified,
+            "supports_run_keys": !policy.is_enforced(),
             "catalog": catalog,
             "catalog_metrics": catalog_metrics,
             "policy": policy.snapshot_json(),
@@ -601,11 +610,14 @@ async fn probe_model(
         })?;
     }
 
-    let timeout_seconds = request.timeout_seconds.unwrap_or(10).clamp(1, 60);
+    let timeout_seconds = request
+        .timeout_seconds
+        .unwrap_or(state.gateway_policy.request_timeout.as_secs())
+        .clamp(1, 60);
     let timeout = std::time::Duration::from_secs(timeout_seconds);
     let deadline_epoch_ms =
         (Utc::now().timestamp_millis() as u64).saturating_add(timeout_seconds * 1000);
-    let (program, args) = match interpreter_for(&resolved.languages) {
+    let (program, args) = match state.executors.interpreter_for(&resolved.languages) {
         Some(interpreter) => (
             interpreter,
             vec![resolved.executor_entry.to_string_lossy().to_string()],
@@ -707,7 +719,7 @@ async fn probe_model(
         "action": "probe",
         "base_url": probe_base_url,
         "model": request.model,
-        "api_key": probe_api_key,
+        "api_key": if enforced { None } else { probe_api_key.as_ref() },
         "provider_config": request.provider_config,
         "timeout_seconds": timeout_seconds,
     });
@@ -807,21 +819,49 @@ async fn probe_model(
 
 pub async fn serve(state: SharedState, addr: std::net::SocketAddr) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(%addr, "KEMO-FLOW-HEAVY server listening");
-    axum::serve(listener, router(state)).await
+    serve_listener(state, listener).await
+}
+
+pub async fn serve_listener(
+    state: SharedState,
+    listener: tokio::net::TcpListener,
+) -> std::io::Result<()> {
+    let addr = listener.local_addr()?;
+    if !addr.ip().is_loopback() && !state.auth.enabled() {
+        return Err(std::io::Error::other("非回环监听必须启用网页认证"));
+    }
+    recovery::startup(&state)
+        .await
+        .map_err(std::io::Error::other)?;
+    tracing::info!("KEMO-FLOW-HEAVY server listening: http://{addr}");
+    let app = router(state.clone()).layer(axum::Extension(addr));
+    #[cfg(windows)]
+    let app = if addr.ip().is_loopback() {
+        app.merge(auth::protect(
+            local_export::routes(state.clone(), addr),
+            &state,
+        ))
+    } else {
+        app
+    };
+    tokio::select! {
+        result = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()) => result,
+        () = timers::watch(state) => Err(std::io::Error::other("定时调度器意外退出")),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // 基础端点
 // ---------------------------------------------------------------------------
 
-async fn health() -> Json<Value> {
+async fn health(addr: Option<axum::Extension<std::net::SocketAddr>>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "product": "KEMO-FLOW-HEAVY",
         "framework": FRAMEWORK_VERSION,
         "runtime": "rust",
         "phase": 2,
+        "native_export": cfg!(windows) && addr.is_some_and(|a| a.ip().is_loopback()),
     }))
 }
 
@@ -884,13 +924,13 @@ async fn reload_extensions(State(state): State<SharedState>) -> ApiResult {
             .map_err(|_| internal_lock_error())?
             .registry
             .clone();
-        let next = market::candidate(&state.paths, &current, None).map_err(market_api_error)?;
+        let next = packages::candidate(&state.paths, &current, None).map_err(package_api_error)?;
         let mut applied = state
             .registry
             .write()
             .map_err(|_| internal_lock_error())?
             .publish(next)
-            .map_err(market_api_error)?;
+            .map_err(package_api_error)?;
         applied["reloaded"] = json!(true);
         Ok(Json(applied))
     })
@@ -909,52 +949,47 @@ async fn change_registry(
     .map_err(|_| internal_lock_error())?
 }
 
-fn market_result(result: Result<(Value, Value), MarketError>) -> ApiResult {
-    let (mut info, published) = result.map_err(market_api_error)?;
+fn package_result(result: Result<(Value, Value), PackageError>) -> ApiResult {
+    let (mut info, published) = result.map_err(package_api_error)?;
     info["extensions"] = published["extensions"].clone();
     info["governor"] = published["governor"].clone();
     Ok(Json(info))
 }
 
-fn market_api_error(error: crate::market::MarketError) -> ApiError {
-    use crate::market::MarketErrorKind;
+fn package_api_error(error: crate::packages::PackageError) -> ApiError {
+    use crate::packages::PackageErrorKind;
     match error.kind {
-        MarketErrorKind::Invalid => ApiError::new(
+        PackageErrorKind::Invalid => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "package_invalid",
             error.message,
         ),
-        MarketErrorKind::Policy => ApiError::new(
+        PackageErrorKind::Policy => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "gateway_policy_violation",
             error.message,
         ),
-        MarketErrorKind::BadRequest => ApiError::bad_request(error.message),
-        MarketErrorKind::Conflict => ApiError::conflict("market_conflict", error.message),
-        MarketErrorKind::NotFound => ApiError::not_found(error.message),
-        MarketErrorKind::Internal => ApiError::new(
+        PackageErrorKind::BadRequest => ApiError::bad_request(error.message),
+        PackageErrorKind::Conflict => ApiError::conflict("package_conflict", error.message),
+        PackageErrorKind::NotFound => ApiError::not_found(error.message),
+        PackageErrorKind::Internal => ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "market_error",
+            "package_error",
             error.message,
         ),
     }
 }
 
-async fn list_market(State(state): State<SharedState>) -> ApiResult {
-    let registry = state.registry.read().map_err(|_| internal_lock_error())?;
-    let payload = crate::market::market_json(&state.paths, &registry).map_err(market_api_error)?;
-    Ok(Json(payload))
-}
-
 #[derive(Debug, Deserialize)]
-struct MarketInstallRequest {
-    entry_id: String,
+#[serde(deny_unknown_fields)]
+struct PackageInstallRequest {
+    packages: Vec<packages::Upload>,
     confirmation: Option<Value>,
 }
 
-async fn plan_market(
+async fn plan_packages(
     State(state): State<SharedState>,
-    Json(payload): Json<MarketInstallRequest>,
+    Json(payload): Json<PackageInstallRequest>,
 ) -> ApiResult {
     change_registry(state, move |state| {
         let current = state
@@ -963,24 +998,17 @@ async fn plan_market(
             .map_err(|_| internal_lock_error())?
             .registry
             .clone();
-        Ok(Json(json!(market::plan(
-            &state.paths,
-            &current,
-            payload.entry_id.trim()
-        )
-        .map_err(market_api_error)?)))
+        let plan =
+            packages::plan(&state.paths, &current, payload.packages).map_err(package_api_error)?;
+        Ok(Json(json!(plan)))
     })
     .await
 }
 
-async fn install_from_market(
+async fn install_packages(
     State(state): State<SharedState>,
-    Json(payload): Json<MarketInstallRequest>,
+    Json(payload): Json<PackageInstallRequest>,
 ) -> ApiResult {
-    let entry_id = payload.entry_id.trim();
-    if entry_id.is_empty() {
-        return Err(ApiError::bad_request("entry_id 不能为空"));
-    }
     change_registry(state, move |state| {
         let current = state
             .registry
@@ -988,9 +1016,9 @@ async fn install_from_market(
             .map_err(|_| internal_lock_error())?
             .registry
             .clone();
-        let plan = market::plan(&state.paths, &current, payload.entry_id.trim())
-            .map_err(market_api_error)?;
-        market_result(market::install(
+        let plan =
+            packages::plan(&state.paths, &current, payload.packages).map_err(package_api_error)?;
+        package_result(packages::install(
             &state.paths,
             &current,
             plan,
@@ -999,7 +1027,7 @@ async fn install_from_market(
                 state
                     .registry
                     .write()
-                    .map_err(|_| MarketError::new(MarketErrorKind::Internal, "注册锁不可用"))?
+                    .map_err(|_| PackageError::new(PackageErrorKind::Internal, "注册锁不可用"))?
                     .publish(next)
             },
         ))
@@ -1008,13 +1036,13 @@ async fn install_from_market(
 }
 
 #[derive(Debug, Deserialize)]
-struct MarketUninstallRequest {
+struct PackageUninstallRequest {
     package_id: String,
 }
 
 async fn uninstall_package(
     State(state): State<SharedState>,
-    Json(payload): Json<MarketUninstallRequest>,
+    Json(payload): Json<PackageUninstallRequest>,
 ) -> ApiResult {
     let package_id = payload.package_id.trim();
     if package_id.is_empty() {
@@ -1029,7 +1057,7 @@ async fn uninstall_package(
             ));
         }
         let current = active.registry.clone();
-        market_result(market::uninstall(
+        package_result(packages::uninstall(
             &state.paths,
             &current,
             payload.package_id.trim(),
@@ -1132,6 +1160,7 @@ fn ui_content_type(path: &std::path::Path) -> &'static str {
 
 #[derive(Debug, Deserialize)]
 struct CreateWorkflowBody {
+    parent: Option<String>,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -1143,6 +1172,41 @@ struct InvokeWorkflowBody {
     /// 等待运行的超时时间（毫秒，默认 120000，范围 50–600000）；超时后返回当前状态并继续运行。
     #[serde(default)]
     timeout_ms: Option<u64>,
+}
+
+async fn list_resources(State(state): State<SharedState>) -> ApiResult {
+    let store = state.store.lock().map_err(|_| internal_lock_error())?;
+    Ok(Json(json!({ "resources": store.resources()? })))
+}
+
+async fn edit_resources(
+    State(state): State<SharedState>,
+    Json(edit): Json<ResourceEdit>,
+) -> ApiResult {
+    if let ResourceEdit::Import { items, .. } = &edit {
+        for item in items {
+            if let Content::Workflow { document } = &item.content {
+                gateway_policy_scan_document(&state.gateway_policy, document)?;
+            }
+        }
+    }
+    let store = state.store.lock().map_err(|_| internal_lock_error())?;
+    Ok(Json(json!({ "ids": store.edit_resources(edit)? })))
+}
+
+#[derive(Deserialize)]
+struct ExportResources {
+    ids: Vec<String>,
+}
+async fn export_resources(
+    State(state): State<SharedState>,
+    Json(body): Json<ExportResources>,
+) -> ApiResult {
+    let store = state.store.lock().map_err(|_| internal_lock_error())?;
+    let items = store.export_resources(&body.ids)?;
+    Ok(Json(
+        json!({ "format": "kemo.resources/v1", "items": items }),
+    ))
 }
 
 async fn list_workflows(State(state): State<SharedState>) -> ApiResult {
@@ -1186,7 +1250,7 @@ async fn create_workflow(
     };
     let revision = {
         let store = state.store.lock().map_err(|_| internal_lock_error())?;
-        store.save_workflow(&mut document)?
+        store.create_in_folder(&mut document, body.parent.as_deref())?
     };
     Ok(Json(json!({ "workflow": document, "revision": revision })))
 }
@@ -1197,7 +1261,7 @@ async fn update_workflow(
     Json(mut document): Json<WorkflowDocument>,
 ) -> ApiResult {
     // 保存期先做不依赖网络的独占策略检查：一律拒绝节点携带网关密钥/覆盖 origin。
-    gateway_policy_scan_document(&state, &document)?;
+    gateway_policy_scan_document(&state.gateway_policy, &document)?;
     let store = state.store.lock().map_err(|_| internal_lock_error())?;
     let existing = store
         .workflow(&id)?
@@ -1235,6 +1299,7 @@ async fn validate_workflow(
         .read()
         .map_err(|_| internal_lock_error())?
         .clone();
+    gateway_policy_scan_document(&state.gateway_policy, &document)?;
     let edge_count = document.edges.len();
     match resolve(document, &registry) {
         Ok(resolved) => Ok(Json(json!({
@@ -1266,11 +1331,10 @@ async fn validate_workflow(
 /// 独占模式下：节点不得携带 `api_key`、不得用 `base_url` 覆盖宿主固定的网关 origin、
 /// 不得通过 `adapter` 指定非官方适配器；节点里显式声明（或配置提供方透传）的
 /// `model` 会返回给调用方，供运行前对照官方目录校验。
-fn gateway_policy_scan_document(
-    state: &AppState,
+pub fn gateway_policy_scan_document(
+    policy: &GatewayPolicyConfig,
     document: &WorkflowDocument,
 ) -> Result<Vec<String>, ApiError> {
-    let policy = &state.gateway_policy;
     if !policy.is_enforced() {
         return Ok(Vec::new());
     }
@@ -1348,11 +1412,14 @@ fn gateway_policy_scan_document(
 /// 运行前校验：显式声明或配置提供方透传的模型必须存在于官方目录。
 ///
 /// 目录不可达时按独占策略直接拒绝（不静默回退旧数据）。
-async fn enforce_gateway_models(state: &AppState, models: &[String]) -> Result<(), ApiError> {
-    if models.is_empty() || !state.gateway_policy.is_enforced() {
+pub async fn enforce_gateway_models(
+    service: &GatewayCatalogService,
+    models: &[String],
+) -> Result<(), ApiError> {
+    if models.is_empty() {
         return Ok(());
     }
-    let catalog = state.gateway_catalog.catalog().await?;
+    let catalog = service.catalog().await?;
     for model in models {
         if !catalog.contains(model) {
             return Err(GatewayPolicyError::ModelUnavailable(model.clone()).into());
@@ -1365,20 +1432,208 @@ async fn enforce_gateway_models(state: &AppState, models: &[String]) -> Result<(
 // 运行
 // ---------------------------------------------------------------------------
 
-async fn create_run(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> ApiResult {
+#[derive(Deserialize)]
+struct ArtifactsQuery {
+    #[serde(default)]
+    trashed: bool,
+    node_id: Option<String>,
+    offset: Option<u32>,
+    limit: Option<u32>,
+}
+
+async fn workflow_artifacts(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<ArtifactsQuery>,
+) -> ApiResult {
+    let limit = query.limit.unwrap_or(40).clamp(1, 100);
+    let store = state.store.lock().map_err(|_| internal_lock_error())?;
+    let mut events = store.artifact_page(
+        &id,
+        query.node_id.as_deref(),
+        limit + 1,
+        query.offset.unwrap_or_default(),
+        query.trashed,
+    )?;
+    let more = events.len() > limit as usize;
+    events.truncate(limit as usize);
+    Ok(Json(
+        json!({ "events": events, "has_more": more, "trashed": query.trashed }),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrashArtifacts {
+    items: Vec<ArtifactTarget>,
+    trashed: bool,
+}
+
+async fn set_artifact_trash(
+    State(state): State<SharedState>,
+    Json(body): Json<TrashArtifacts>,
+) -> ApiResult {
+    let store = state.store.lock().map_err(|_| internal_lock_error())?;
+    let changed = store.set_artifact_trash(&body.items, body.trashed)?;
+    Ok(Json(json!({ "changed": changed })))
+}
+
+#[derive(Deserialize)]
+struct RunCredential {
+    base_url: String,
+    api_key: String,
+}
+
+#[derive(Deserialize)]
+struct RunRequest {
+    revision: Option<u64>,
+    gateway: Option<RunCredential>,
+    #[serde(default)]
+    gateway_keys: BTreeMap<String, RunCredential>,
+}
+
+// 仅绑定当前版本中实际使用该地址的官方网关节点，密钥绝不合并进 config。
+fn bind_run_keys(
+    workflow: &mut ResolvedWorkflow,
+    policy: &GatewayPolicyConfig,
+    body: &[u8],
+) -> Result<(), ApiError> {
+    if body.is_empty() {
+        return Ok(());
+    }
+    let invalid = || {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "请检查网关地址、临时密钥和配置连线",
+        )
+    };
+    let request: RunRequest = serde_json::from_slice(body).map_err(|_| invalid())?;
+    if request.gateway.is_none() && request.gateway_keys.is_empty() {
+        return Ok(());
+    }
+    if policy.is_enforced() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "gateway_policy_violation",
+            "独占模式不接受临时密钥",
+        ));
+    }
+    if request.revision != Some(workflow.document.revision) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "revision_conflict",
+            "工作流已变更，请重新打开并确认网关配置",
+        ));
+    }
+    let connection = |credential: &RunCredential| {
+        let (_, origin) = kemo_runtime::gateway_policy::canonicalize_base_url(&credential.base_url)
+            .map_err(|_| invalid())?;
+        if credential.api_key.len() > 8192 || credential.api_key.chars().any(char::is_control) {
+            return Err(invalid());
+        }
+        Ok(kemo_runtime::workflow::RunGatewayKey {
+            origin,
+            api_key: credential.api_key.clone(),
+        })
+    };
+    for (id, credential) in request.gateway_keys {
+        let source = workflow.nodes.get(&id).ok_or_else(invalid)?;
+        let reference = &source.module.reference;
+        let probe = reference.package.as_str() == GATEWAY_PACKAGE
+            && reference.contribution.as_str() == "gateway_probe";
+        if !probe && reference.to_string() != "kemo.builtin.text-tools/api_config" {
+            return Err(invalid());
+        }
+        if source
+            .definition
+            .config
+            .get("base_url")
+            .and_then(Value::as_str)
+            != Some(credential.base_url.as_str())
+            || credential.api_key.trim().is_empty()
+        {
+            return Err(invalid());
+        }
+        let key = connection(&credential)?;
+        let mut used = false;
+        for (target_id, target) in &mut workflow.nodes {
+            if target.module.reference.package.as_str() != GATEWAY_PACKAGE {
+                continue;
+            }
+            let matches = if probe {
+                target_id == &id
+            } else {
+                workflow
+                    .config_incoming
+                    .get(target_id)
+                    .is_some_and(|bindings| {
+                        let mut model = bindings.iter().filter(|b| b.config_input_id == "model");
+                        model.next().is_some_and(|b| b.provider_node == id)
+                            && model.next().is_none()
+                    })
+            };
+            if matches {
+                if target.gateway_key.is_some() {
+                    return Err(invalid());
+                }
+                target.gateway_key = Some(key.clone());
+                used = true;
+            }
+        }
+        if !used {
+            return Err(invalid());
+        }
+    }
+    if let Some(credential) = request.gateway {
+        let key = connection(&credential)?;
+        for node in workflow.nodes.values_mut() {
+            let reference = &node.module.reference;
+            if reference.package.as_str() == GATEWAY_PACKAGE
+                && matches!(
+                    reference.contribution.as_str(),
+                    "gateway_chat"
+                        | "gateway_agent"
+                        | "gateway_embedding"
+                        | "gateway_rerank"
+                        | "gateway_probe"
+                )
+                && node.gateway_key.is_none()
+            {
+                node.gateway_key = Some(key.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn create_run(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> ApiResult {
+    launch_run(state, id, body, None).await
+}
+
+async fn launch_run(
+    state: SharedState,
+    id: String,
+    body: Bytes,
+    timer: Option<&kemo_runtime::persistence::timers::DueTimer>,
+) -> ApiResult {
     let document = {
         let store = state.store.lock().map_err(|_| internal_lock_error())?;
         store
             .workflow(&id)?
             .ok_or_else(|| ApiError::not_found(format!("未找到工作流：{id}")))?
     };
-    let declared_models = gateway_policy_scan_document(&state, &document)?;
+    let declared_models = gateway_policy_scan_document(&state.gateway_policy, &document)?;
     let registry = state
         .registry
         .read()
         .map_err(|_| internal_lock_error())?
         .clone();
-    let resolved = match resolve(document.clone(), &registry) {
+    let mut resolved = match resolve(document.clone(), &registry) {
         Ok(resolved) => resolved,
         Err(RuntimeError::InvalidWorkflow(message)) => {
             return Err(ApiError::new(
@@ -1390,7 +1645,8 @@ async fn create_run(State(state): State<SharedState>, AxumPath(id): AxumPath<Str
         }
         Err(other) => return Err(other.into()),
     };
-    enforce_gateway_models(&state, &declared_models).await?;
+    bind_run_keys(&mut resolved, &state.gateway_policy, &body)?;
+    enforce_gateway_models(&state.gateway_catalog, &declared_models).await?;
     let snapshot = serde_json::to_value(&document).map_err(|error| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -1411,22 +1667,36 @@ async fn create_run(State(state): State<SharedState>, AxumPath(id): AxumPath<Str
 
     {
         let store = state.store.lock().map_err(|_| internal_lock_error())?;
-        store.create_run(&run_id, &document, RunState::Created, Some(&snapshot))?;
-        let created = Envelope::new(
-            run_id.clone(),
-            1,
-            format!("evt_{}", uuid::Uuid::new_v4().simple())
-                .parse::<OpaqueId>()
-                .expect("event id 必须合法"),
-            now_rfc3339(),
-            EventType::RunCreated,
-            json!({
-                "workflow_id": document.id,
-                "revision": document.revision,
-                "trigger": "manual",
-            }),
-        );
-        store.append_event(&created)?;
+        let started = store.transaction(|| {
+            if let Some(timer) = timer {
+                if timer.revision != document.revision
+                    || !store.advance_timer(timer, Some(&run_id), None)?
+                {
+                    return Ok(false);
+                }
+            }
+            store.create_run(&run_id, &document, RunState::Created, Some(&snapshot))?;
+            let created = Envelope::new(
+                run_id.clone(),
+                1,
+                format!("evt_{}", uuid::Uuid::new_v4().simple())
+                    .parse::<OpaqueId>()
+                    .expect("event id 必须合法"),
+                now_rfc3339(),
+                EventType::RunCreated,
+                json!({
+                    "workflow_id": document.id,
+                    "revision": document.revision,
+                    "trigger": if timer.is_some() {"timer"} else {"manual"},
+                    "restart": recovery::restart_marker(&resolved,&registry,0),
+                }),
+            );
+            store.append_event(&created)?;
+            Ok(true)
+        })?;
+        if !started {
+            return Ok(Json(json!({"status":"skipped"})));
+        }
     }
 
     let cancel = CancelFlag::new();
@@ -1461,7 +1731,7 @@ async fn invoke_workflow(
 ) -> ApiResult {
     let timeout_ms = body.timeout_ms.unwrap_or(120_000).clamp(50, 600_000);
     let started = Instant::now();
-    let created: Json<Value> = create_run(State(state.clone()), AxumPath(id)).await?;
+    let created: Json<Value> = create_run(State(state.clone()), AxumPath(id), Bytes::new()).await?;
     let run_id = created
         .0
         .get("run_id")
@@ -1586,77 +1856,98 @@ fn spawn_run(
         };
         let governor = Some(registry.governor.clone());
         let _usage = registry.usage;
-        let engine = Engine::new(
-            registry.registry,
-            state.cas.clone(),
-            state.executors.clone(),
-        )
-        .with_cache(Arc::new(DbNodeCache {
-            store: state.store.clone(),
-        }))
-        .with_governor(governor);
-        let mut options = RunOptions::new(state.paths.workspaces_dir());
+        let engine = Engine::new(registry.registry, state.cas.clone(), registry.executors)
+            .with_cache(Arc::new(DbNodeCache {
+                store: state.store.clone(),
+            }))
+            .with_governor(governor);
+        let mut options = RunOptions::for_host(
+            state.paths.workspaces_dir(),
+            state.max_parallel,
+            state.executors.default_timeout,
+            &state.gateway_policy,
+            state.gateway_api_key.as_deref(),
+        );
         options.cancel = cancel.clone();
         options.start_seq = 1;
         options.interactions = state.interactions.clone();
-        // 独立分支的并发上限，可用 KEMO_MAX_PARALLEL 覆盖（默认 4）。
-        options.max_parallel = std::env::var("KEMO_MAX_PARALLEL")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or(4)
-            .max(1);
         options.resume = resume;
-        if state.gateway_policy.is_enforced() {
-            // 独占模式：固定 base_url 与网关密钥只由宿主注入，节点无法覆盖。
-            let mut env = BTreeMap::new();
-            env.insert(
-                "KEMO_GATEWAY_BASE_URL".to_string(),
-                state.gateway_policy.base_url.clone(),
-            );
-            options.gateway_env = Some(env);
-            if let Some(api_key) = state.gateway_api_key.clone() {
-                let mut secrets = BTreeMap::new();
-                secrets.insert("KEMO_GATEWAY_API_KEY".to_string(), api_key);
-                options.gateway_secrets = Some(secrets);
-            }
+        if resolved.loop_edges.is_empty() {
+            options.checkpoint = Some(recovery::writer(state.store.clone(), run_id.clone()));
         }
 
         let store_for_sink = state.clone();
         let run_for_sink = run_id.clone();
+        let cancel_on_error = options.cancel.clone();
         let mut sink = move |envelope: Envelope| {
             let Ok(store) = store_for_sink.store.lock() else {
+                cancel_on_error.cancel();
                 return;
             };
-            if !matches!(store.append_event(&envelope), Ok(true)) {
-                return;
-            }
-            if envelope.event_type == EventType::RunStateChanged {
-                if let Some(to) = envelope.payload.get("to").and_then(Value::as_str) {
-                    if let Some(next) = RunState::from_known(to) {
-                        let _ = store.set_run_state(&run_for_sink, next, None);
+            let persisted = store.transaction(|| {
+                if !store.append_event(&envelope)? {
+                    return Err(RuntimeError::Engine("运行事件序号冲突".into()));
+                }
+                if envelope.event_type == EventType::RunStateChanged {
+                    if let Some(next) = envelope.payload["to"]
+                        .as_str()
+                        .and_then(RunState::from_known)
+                    {
+                        if matches!(
+                            next,
+                            RunState::Running
+                                | RunState::WaitingInteraction
+                                | RunState::Paused
+                                | RunState::Cancelling
+                        ) {
+                            store.set_run_state(&run_for_sink, next, None)?;
+                        }
                     }
                 }
-            }
-            if envelope.event_type == EventType::NodeStateChanged
-                && envelope.payload.get("to").and_then(Value::as_str) == Some("waiting_interaction")
-            {
-                if let (Some(node_id), Some(execution_id)) =
-                    (envelope.node_id.as_ref(), envelope.execution_id.as_ref())
-                {
-                    let record = NodeRunRecord {
+                if envelope.event_type == EventType::RunFinished {
+                    if let Some(next) = envelope.payload["state"]
+                        .as_str()
+                        .and_then(RunState::from_known)
+                    {
+                        store.set_run_state(&run_for_sink, next, envelope.payload.get("error"))?;
+                    }
+                }
+                let projection = match envelope.event_type {
+                    EventType::NodeStarted => Some(NodeState::Running),
+                    EventType::NodeSkipped => Some(NodeState::Skipped),
+                    EventType::NodeStateChanged
+                        if envelope.payload["to"] == "waiting_interaction" =>
+                    {
+                        Some(NodeState::WaitingInteraction)
+                    }
+                    EventType::NodeStateChanged if envelope.payload["to"] == "cancelled" => {
+                        Some(NodeState::Cancelled)
+                    }
+                    _ => None,
+                };
+                if let (Some(next), Some(node)) = (projection, &envelope.node_id) {
+                    store.upsert_node_run(&NodeRunRecord {
                         run_id: run_for_sink.clone(),
-                        node_id: node_id.to_string(),
-                        execution_id: execution_id.clone(),
+                        node_id: node.to_string(),
+                        execution_id: envelope
+                            .execution_id
+                            .clone()
+                            .unwrap_or_else(|| envelope.event_id.clone()),
                         attempt: 1,
-                        state: NodeState::WaitingInteraction,
+                        state: next,
                         inputs: None,
                         outputs: None,
                         error: None,
                         started_at: Some(envelope.ts.clone()),
                         finished_at: None,
-                    };
-                    let _ = store.upsert_node_run(&record);
+                    })?;
                 }
+                Ok(())
+            });
+            if let Err(error) = persisted {
+                tracing::error!("运行事件保存失败，停止调度：{error}");
+                cancel_on_error.cancel();
+                return;
             }
             if envelope.event_type == EventType::NodeArtifact {
                 if let Some(asset_id) = envelope.payload.get("asset_id").and_then(Value::as_str) {
@@ -1750,10 +2041,52 @@ fn spawn_run(
     });
 }
 
-async fn list_runs(State(state): State<SharedState>) -> ApiResult {
+#[derive(Deserialize)]
+struct RunsQuery {
+    workflow_id: Option<String>,
+}
+async fn list_runs(State(state): State<SharedState>, Query(query): Query<RunsQuery>) -> ApiResult {
     let store = state.store.lock().map_err(|_| internal_lock_error())?;
-    let runs = store.list_runs(100)?;
+    let runs = store.list_workflow_runs(query.workflow_id.as_deref(), 100)?;
     Ok(Json(json!({ "runs": runs })))
+}
+
+// 只列本进程仍持有的任务。历史列表有 100 条上限，也可能包含旧进程遗留的非终态记录。
+async fn active_runs(State(state): State<SharedState>) -> ApiResult {
+    let ids: Vec<_> = state
+        .running
+        .lock()
+        .map_err(|_| internal_lock_error())?
+        .keys()
+        .cloned()
+        .collect();
+    let store = state.store.lock().map_err(|_| internal_lock_error())?;
+    let mut runs = Vec::new();
+    for id in ids {
+        let Some(run) = store.run(&id)? else { continue };
+        if matches!(
+            run.state,
+            RunState::Succeeded | RunState::Failed | RunState::Cancelled | RunState::Interrupted
+        ) {
+            continue;
+        }
+        runs.push(RunSummary {
+            run_id: run.run_id,
+            workflow_id: run.workflow_id,
+            workflow_revision: run.workflow_revision,
+            state: run.state,
+            created_at: run.created_at,
+            updated_at: run.updated_at,
+        });
+    }
+    runs.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.run_id.as_str().cmp(a.run_id.as_str()))
+    });
+    Ok(Json(
+        json!({ "runs": runs, "attention": store.recoveries(None)? }),
+    ))
 }
 
 async fn get_run(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> ApiResult {
@@ -1770,6 +2103,7 @@ async fn get_run(State(state): State<SharedState>, AxumPath(id): AxumPath<String
         "updated_at": run.updated_at,
         "error": run.error,
         "snapshot": run.snapshot,
+        "recovery": store.recoveries(Some(&id))?.first(),
     })))
 }
 
@@ -1839,6 +2173,14 @@ async fn cancel_run(State(state): State<SharedState>, AxumPath(id): AxumPath<Str
         .cloned();
     match cancel {
         Some(flag) => {
+            if !state
+                .store
+                .lock()
+                .map_err(|_| internal_lock_error())?
+                .request_cancel(&id)?
+            {
+                return Err(ApiError::conflict("run_not_active", "运行不在活动状态"));
+            }
             flag.cancel();
             Ok(Json(json!({ "cancelling": true })))
         }
@@ -1848,9 +2190,22 @@ async fn cancel_run(State(state): State<SharedState>, AxumPath(id): AxumPath<Str
 
 /// 从检查点恢复：以父 run 的快照为图，继承已完成节点的输出、跳过集合、
 /// 重跑次数与控制门状态，只重新执行未完成的节点。
-async fn resume_run(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> ApiResult {
+async fn resume_run(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> ApiResult {
+    resume_checkpoint(state, id, body, false).await
+}
+
+async fn resume_checkpoint(
+    state: SharedState,
+    id: String,
+    body: Bytes,
+    automatic: bool,
+) -> ApiResult {
     // 1) 读取父 run、快照、节点记录与事件历史。
-    let (parent_run_id, document, snapshot, records, events) = {
+    let (parent_run_id, document, snapshot, records, events, interrupted) = {
         let store = state.store.lock().map_err(|_| internal_lock_error())?;
         let run = store
             .run(&id)?
@@ -1882,16 +2237,37 @@ async fn resume_run(State(state): State<SharedState>, AxumPath(id): AxumPath<Str
             })?;
         let records = store.node_runs(&run.run_id)?;
         let events = store.events_since(run.run_id.as_str(), 0)?;
-        (run.run_id, document, snapshot, records, events)
+        if automatic && store.workflow(&run.workflow_id)?.is_none() {
+            return Err(ApiError::conflict(
+                "manual_recovery",
+                "工作流已删除或在回收站中",
+            ));
+        }
+        let recovery = store.recoveries(Some(&id))?.pop();
+        if recovery.as_ref().is_some_and(|r| r.child_id.is_some()) {
+            return Err(ApiError::conflict(
+                "already_resumed",
+                "中断任务已恢复，请查看后续运行",
+            ));
+        }
+        (
+            run.run_id,
+            document,
+            snapshot,
+            records,
+            events,
+            recovery.is_some(),
+        )
     };
 
     // 2) 解析快照并重建恢复种子。
+    let declared_models = gateway_policy_scan_document(&state.gateway_policy, &document)?;
     let registry = state
         .registry
         .read()
         .map_err(|_| internal_lock_error())?
         .clone();
-    let resolved = match resolve(document.clone(), &registry) {
+    let mut resolved = match resolve(document.clone(), &registry) {
         Ok(resolved) => resolved,
         Err(RuntimeError::InvalidWorkflow(message)) => {
             return Err(ApiError::new(
@@ -1904,19 +2280,51 @@ async fn resume_run(State(state): State<SharedState>, AxumPath(id): AxumPath<Str
         Err(other) => return Err(other.into()),
     };
 
+    bind_run_keys(&mut resolved, &state.gateway_policy, &body)?;
     let mut seed = ResumeSeed::default();
     let mut inherited: Vec<NodeRunRecord> = Vec::new();
     for record in &records {
         match record.state {
             NodeState::Succeeded => {
-                if let Some(outputs) = &record.outputs {
-                    if let Ok(values) =
-                        serde_json::from_value::<BTreeMap<String, Vec<DataValue>>>(outputs.clone())
-                    {
-                        seed.completed.insert(record.node_id.clone(), values);
-                        inherited.push(record.clone());
+                let invalid = || {
+                    ApiError::conflict(
+                        "checkpoint_invalid",
+                        format!("节点 {} 的已完成输出无法读取", record.node_id),
+                    )
+                };
+                let values: BTreeMap<String, Vec<DataValue>> =
+                    serde_json::from_value(record.outputs.clone().ok_or_else(invalid)?)
+                        .map_err(|_| invalid())?;
+                let node = resolved.node(&record.node_id).ok_or_else(invalid)?;
+                if let Some(port) = kemo_runtime::executor::missing_required_file(
+                    &node.module.contract.outputs,
+                    &values,
+                ) {
+                    return Err(ApiError::conflict(
+                        "checkpoint_missing_file",
+                        format!(
+                            "检查点中节点 {} 缺少文件输出 {}，请重新运行工作流",
+                            record.node_id, port.id
+                        ),
+                    ));
+                }
+                for value in values.values().flatten() {
+                    if value.data_type.is_media() || value.data_type == DataType::AssetRef {
+                        let digest = value
+                            .value
+                            .as_ref()
+                            .and_then(|v| v["asset_id"].as_str())
+                            .and_then(digest_from_asset_id);
+                        if !digest.is_some_and(|sha| state.cas.read_verified(&sha).is_ok()) {
+                            return Err(ApiError::conflict(
+                                "checkpoint_missing_file",
+                                "检查点引用的资产缺失或损坏",
+                            ));
+                        }
                     }
                 }
+                seed.completed.insert(record.node_id.clone(), values);
+                inherited.push(record.clone());
             }
             NodeState::Skipped => {
                 seed.skipped.insert(record.node_id.clone());
@@ -1929,6 +2337,20 @@ async fn resume_run(State(state): State<SharedState>, AxumPath(id): AxumPath<Str
     }
     for event in &events {
         match event.event_type {
+            EventType::NodeStarted => {
+                if let (Some(node), Some(attempt)) =
+                    (&event.node_id, event.payload["attempt"].as_u64())
+                {
+                    let attempt = u32::try_from(attempt)
+                        .ok()
+                        .filter(|n| *n < u32::MAX)
+                        .ok_or_else(|| {
+                            ApiError::conflict("checkpoint_invalid", "节点执行次数不合法")
+                        })?;
+                    let counter = seed.attempts.entry(node.to_string()).or_default();
+                    *counter = (*counter).max(attempt);
+                }
+            }
             EventType::ControlSignal => {
                 let Some(signal) = event.payload.get("signal").and_then(Value::as_str) else {
                     continue;
@@ -1959,6 +2381,19 @@ async fn resume_run(State(state): State<SharedState>, AxumPath(id): AxumPath<Str
         }
     }
 
+    let depth = if automatic {
+        recovery::validate(
+            &resolved,
+            &registry,
+            &events,
+            &records,
+            &seed,
+            state.gateway_policy.is_enforced(),
+        )?
+    } else {
+        0
+    };
+    enforce_gateway_models(&state.gateway_catalog, &declared_models).await?;
     // 3) 创建新的 run，写入 run.created 事件并复制继承节点的记录。
     let run_id: OpaqueId = format!("run_{}", uuid::Uuid::new_v4().simple())
         .parse()
@@ -1973,30 +2408,49 @@ async fn resume_run(State(state): State<SharedState>, AxumPath(id): AxumPath<Str
     let skipped_nodes: Vec<String> = seed.skipped.iter().cloned().collect();
     {
         let store = state.store.lock().map_err(|_| internal_lock_error())?;
-        store.create_run(&run_id, &document, RunState::Created, Some(&snapshot))?;
-        let created = Envelope::new(
-            run_id.clone(),
-            1,
-            format!("evt_{}", uuid::Uuid::new_v4().simple())
-                .parse::<OpaqueId>()
-                .expect("event id 必须合法"),
-            now_rfc3339(),
-            EventType::RunCreated,
-            json!({
-                "workflow_id": document.id,
-                "revision": document.revision,
-                "trigger": "resume",
-                "parent_run_id": parent_run_id,
-                "resumed_nodes": resumed_nodes,
-                "skipped_nodes": skipped_nodes,
-            }),
-        );
-        store.append_event(&created)?;
-        for record in &inherited {
-            let mut copy = record.clone();
-            copy.run_id = run_id.clone();
-            let _ = store.upsert_node_run(&copy);
+        if interrupted
+            && store
+                .recoveries(Some(&id))?
+                .iter()
+                .any(|r| r.child_id.is_some())
+        {
+            return Err(ApiError::conflict(
+                "already_resumed",
+                "中断任务已恢复，请查看后续运行",
+            ));
         }
+        store.transaction(|| {
+            store.create_run(&run_id, &document, RunState::Created, Some(&snapshot))?;
+            let created = Envelope::new(
+                run_id.clone(),
+                1,
+                format!("evt_{}", uuid::Uuid::new_v4().simple())
+                    .parse::<OpaqueId>()
+                    .expect("event id 必须合法"),
+                now_rfc3339(),
+                EventType::RunCreated,
+                json!({
+                    "workflow_id": document.id,
+                    "revision": document.revision,
+                    "trigger": "resume",
+                    "automatic":automatic,
+                    "restart": recovery::restart_marker(&resolved,&registry,depth),
+                    "parent_run_id": parent_run_id,
+                    "resumed_nodes": resumed_nodes,
+                    "skipped_nodes": skipped_nodes,
+                }),
+            );
+            store.append_event(&created)?;
+            for record in &inherited {
+                let mut copy = record.clone();
+                copy.run_id = run_id.clone();
+                store.upsert_node_run(&copy)?;
+            }
+            if interrupted {
+                store.link_recovery(&id, run_id.as_str())?;
+            }
+            Ok(())
+        })?;
     }
 
     let cancel = CancelFlag::new();
@@ -2072,6 +2526,8 @@ struct AssetUploadQuery {
 
 #[derive(Debug, Deserialize)]
 struct AssetContentQuery {
+    run_id: Option<String>,
+    seq: Option<u64>,
     #[serde(default)]
     mime: Option<String>,
     #[serde(default)]
@@ -2408,27 +2864,43 @@ async fn get_asset_content(
     let sha = digest_from_asset_id(&id)
         .ok_or_else(|| ApiError::bad_request("资产 ID 不合法（应为 sha256:<hex>）"))?;
     let asset_id = format!("sha256:{sha}");
-    let record = state
-        .store
-        .lock()
-        .map_err(|_| internal_lock_error())?
-        .asset_get(&asset_id)
-        .map_err(|error| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "asset_store_failed",
-                error.to_string(),
-            )
-        })?;
-    let mime = record
-        .as_ref()
-        .map(|record| record.mime_type.clone())
-        .or_else(|| query.mime.as_deref().map(normalize_mime))
-        .unwrap_or_else(|| "application/octet-stream".to_string());
-    let file_name = record
-        .as_ref()
-        .and_then(|record| record.file_name.clone())
-        .or_else(|| query.file_name.as_deref().and_then(sanitize_file_name));
+    let (mime, file_name) = {
+        let store = state.store.lock().map_err(|_| internal_lock_error())?;
+        match (query.run_id.as_deref(), query.seq) {
+            (Some(run), Some(seq)) => {
+                // CAS 只决定内容，同一摘要可有多个不同名称和格式的交付事件。
+                let event = store
+                    .artifact_event(run, seq)?
+                    .filter(|event| {
+                        event.payload["asset_id"]
+                            .as_str()
+                            .and_then(digest_from_asset_id)
+                            .as_ref()
+                            == Some(&sha)
+                    })
+                    .ok_or_else(|| ApiError::not_found("未找到与此资产匹配的运行产物"))?;
+                (
+                    normalize_mime(event.payload["mime_type"].as_str().unwrap_or_default()),
+                    event.payload["file_name"]
+                        .as_str()
+                        .and_then(sanitize_file_name),
+                )
+            }
+            (None, None) => {
+                let record = store.asset_get(&asset_id)?;
+                let mime = record
+                    .as_ref()
+                    .map(|record| record.mime_type.clone())
+                    .or_else(|| query.mime.as_deref().map(normalize_mime))
+                    .unwrap_or_else(|| "application/octet-stream".to_string());
+                let name = record
+                    .and_then(|record| record.file_name)
+                    .or_else(|| query.file_name.as_deref().and_then(sanitize_file_name));
+                (mime, name)
+            }
+            _ => return Err(ApiError::bad_request("run_id 与 seq 必须同时提供")),
+        }
+    };
     let download = query.download.unwrap_or(false);
     let path = state.cas.blob_file(&sha).map_err(|error| {
         ApiError::new(
@@ -2611,6 +3083,57 @@ async fn gc_assets(
 mod tests {
     use super::*;
 
+    #[test]
+    fn host_uses_snapshot_for_limits_credentials_and_interpreters() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = AppConfig::load_with_env(root, None, Default::default(), |key| {
+            Some(
+                match key {
+                    "KEMO_GATEWAY_ONLY" => "false",
+                    "KEMO_MAX_PARALLEL" => "6",
+                    "KEMO_MAX_CONCURRENT_RUNS" => "2",
+                    "KEMO_ASSET_QUOTA_BYTES" => "900",
+                    "KEMO_EXECUTOR_TIMEOUT_SECS" => "24",
+                    "KEMO_EXECUTOR_MAX_LINE_BYTES" => "88000",
+                    "KEMO_NODE_BIN" => "bin/node",
+                    "KEMO_STATIC_DIR" => "static",
+                    _ => return None,
+                }
+                .into(),
+            )
+        })
+        .unwrap();
+        let state =
+            AppState::with_config(RuntimePaths::from_config(root, &config), &config).unwrap();
+        assert!(state.gateway_api_key.is_none());
+        assert!(!state.gateway_policy.enabled);
+        assert_eq!(state.run_permits.available_permits(), 2);
+        assert_eq!(state.asset_quota_bytes, 900);
+        assert_eq!(state.max_parallel, 6);
+        assert_eq!(state.executors.default_timeout.as_secs(), 24);
+        assert_eq!(state.executors.limits.max_line_bytes, Some(88000));
+        assert_eq!(
+            state.executors.interpreter_for(&["js".into()]),
+            Some(root.join("bin/node"))
+        );
+        assert_eq!(state.static_dir, root.join("static"));
+    }
+
+    #[test]
+    fn missing_key_rejects_host_before_opening_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AppConfig::load_with_env(dir.path(), None, Default::default(), |k| {
+            (k == "KEMO_GATEWAY_PACKAGE_SHA256").then(|| "f".repeat(64))
+        })
+        .unwrap();
+        let paths = RuntimePaths::from_config(dir.path(), &config);
+        let db = paths.database_path();
+        let error = AppState::with_config(paths, &config).err().unwrap();
+        assert!(error.to_string().contains("KEMO_GATEWAY_API_KEY"));
+        assert!(!db.exists());
+    }
+
     #[tokio::test]
     async fn reload_keeps_in_flight_permits_and_snapshot() {
         use kemo_runtime::discovery::{ExtensionRoot, ExtensionSource};
@@ -2621,6 +3144,7 @@ mod tests {
         let mut active = RegistryState {
             governor: Arc::new(ModuleGovernor::from_registry(&registry)),
             registry: Arc::new(registry.clone()),
+            executors: ExecutorManager::new(),
             usage: Arc::new(()),
         };
         let old = active.clone();
@@ -2643,6 +3167,17 @@ mod tests {
         .await
         .unwrap()
         .is_some());
+    }
+
+    #[test]
+    fn run_body_keeps_credentials_optional() {
+        let empty: RunRequest = serde_json::from_str("{}").unwrap();
+        assert!(empty.gateway.is_none() && empty.gateway_keys.is_empty());
+        let single: RunRequest = serde_json::from_str(
+            r#"{"revision":1,"gateway":{"base_url":"http://127.0.0.1:8531","api_key":"test"}}"#,
+        )
+        .unwrap();
+        assert!(single.gateway.is_some() && single.gateway_keys.is_empty());
     }
 
     #[test]
