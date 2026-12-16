@@ -220,7 +220,7 @@ return { outputs: {}, control: { signal: 'route', payload: { route: 'left' } } }
 挂载点当前支持全部 7 种：`inspector`（检查器面板）、`node_body`（声明式字段 + 组件配置）、`console_tab`/`runtime_view`（运行区扩展标签页）、`global_panel`（顶栏「扩展面板」浮层）、`page`（顶栏「扩展页面」全屏浮层，多页签切换）、`dialog`（由 `open_dialog` 打开的模态浮层）。
 等待人工交互期间，自定义 `page`/`dialog` 浮层层级高于内置交互遮罩，可由扩展面板接管决策（内置表单仍是默认入口）。
 资源 URL 形如 `/api/packages/{package_id}/ui/constant-editor.html`，只允许读取包内 `ui/` 目录。
-参考实现：`extensions/builtin/text-tools/ui/constant-editor.html`（配置读写）、`ui/constant-viewer.html`（console_tab + global_panel + page + action）、`ui/constant-dialog.html`（dialog + interaction_decision）、`extensions/builtin/json-tools/ui/extract-editor.html`（验收面板）与 `apps/studio/src/components/UiMountFrame.tsx`；回归用例 `node tools/e2e/ui-bridge.mjs`。
+参考实现：`extensions/builtin/text-tools/ui/constant-editor.html`（配置读写）、`ui/constant-viewer.html`（console_tab + global_panel + page + action）、`ui/constant-dialog.html`（dialog + interaction_decision）、`extensions/builtin/json-tools/ui/extract-editor.html`（验收面板）与 `apps/studio/src/components/UiMountFrame.tsx`；回归用例 `pnpm test:e2e --filter=ui-bridge.mjs`。
 
 ### 4.2 端到端验收示例：`json-tools`
 
@@ -253,7 +253,7 @@ return { outputs: {}, control: { signal: 'route', payload: { route: 'left' } } }
 ```
 
 `scripts/word-count.js` 导出 `async function ({ inputs, config, log })`，返回 `{ 端口: 原始值 }` 即可。
-执行时工作目录为包根、`binding.entry` 指向脚本入口；回归用例 `node tools/e2e/script-demo.mjs`。
+执行时工作目录为包根、`binding.entry` 指向脚本入口；回归用例 `pnpm test:e2e --filter=script-demo.mjs`。
 
 ### 4.4 配置模块：用 `config` 边向执行节点注入配置（Phase 1 基础版）
 
@@ -283,10 +283,10 @@ return { outputs: {}, control: { signal: 'route', payload: { route: 'left' } } }
 执行器在 `execute.config_inputs` 中收到 `{ prompt: {...}, api: {...} }`（多个绑定同一槽位时为数组）。
 运行前静态校验保证 `required` 槽位已绑定、类型匹配、`multiple=false` 不重复。参考实现：
 `modules/compose.js`、`extensions/builtin/text-tools` 的 `prompt_template`/`api_config`/`compose`；回归用例
-`node tools/e2e/config-demo.mjs` 与 `node tools/e2e/config-ui.mjs`。
+`pnpm test:e2e --filter=config-demo.mjs` 与 `pnpm test:e2e --filter=config-ui.mjs`。
 
 **配置默认值与作用域（Phase 1）**：有效配置按三层浅合并——① 注册默认（端口 `default`；`config` 端口摊平字段，其余端口以端口 ID 为键）→ ② 工作流 `shared_config[<模块 QualifiedRef>]`（工作流级共享，Studio 检查器可直接编辑）→ ③ 配置节点自身 `config`（节点局部覆写）。实现示例见 `text-tools` 的 `prompt_template`/`api_config`，回归用例
-`node tools/e2e/config-scope-demo.mjs`（API 链）与 `node tools/e2e/shared-config-ui.mjs`（Studio 编辑）。
+`pnpm test:e2e --filter=config-scope-demo.mjs`（API 链）与 `pnpm test:e2e --filter=shared-config-ui.mjs`（Studio 编辑）。
 
 ### 4.5 Agent 运行器：用 `agent_runtime` 贡献接入 Agent 模块（Phase 1）
 
@@ -315,7 +315,30 @@ Executor Protocol；`module_type:"agent"` 的模块只声明 `implementation:{ "
 运行器入口文件的导出函数与脚本/执行器模块一致：`async ({ inputs, config_inputs, context, log })` 返回输出端口映射；
 运行器日志经 `node.log` 事件上报。注册中心快照通过 `GET /api/extensions` 的 `agent_runtimes` 数组暴露
 运行器能力声明，Studio 调色板按 `module_type` 通用渲染 Agent 模块。参考实现：
-`extensions/builtin/text-tools/agent/echo-agent.js`；回归用例 `node tools/e2e/agent-demo.mjs`。
+`extensions/builtin/text-tools/agent/echo-agent.js`；回归用例 `pnpm test:e2e --filter=agent-demo.mjs`。
+
+#### 智能体选择与本地运行器
+
+`implementation.runtime` 仍是默认运行器。模块可另声明 `runtime_choices`（名称 → 完整 agent_runtime 引用，必须包含默认项）。注册时校验全部引用。节点只保存 `config.agent` 的选项名称；省略使用默认值，未声明的值会被拒绝。未声明选项的旧模块不受影响。修改选项名称需考虑已有工作流的迁移。
+
+内置 `kemo.builtin.kemo-gateway/gateway_agent` 共用 `agent/cli.js`，由静态绑定参数选择一个 CLI。授权原生工具后，Pi、Claude Code（acceptEdits）和 Codex（workspace-write）在独立伪终端中运行各自的交互界面。DSH 当前使用 headless，旧版禁用工具的节点仍用非交互入口。模型和思考程度由工作台选择，`config.system` 为任务指令。模型需支持函数调用，工具数量、并行调用和多模态能力取决于网关模型。
+
+1. 在源码仓库根目录运行 `pnpm agents:install`（Node.js 22.19+）。版本与校验值见 `tools/agent-runtimes/package-lock.json`。不向全局安装，不随桌面安装包分发。仅验证 Windows x64 源码环境；使用和再分发须遵守各自许可。独占模式更新官方包后须重新核对摘要。
+2. 连接必需的文本任务 `text_in`，可选参考文件 `source` 和参考文件组 `sources`（合计最多 64 个）。执行器按单文件、文件组的顺序把宿主提供的资产副本放入工作目录，命名为 `reference.扩展名`、`reference-2.扩展名` 等，不采用工作流中的本机路径。智能体回复走 `text`，文件由宿主校验并导入 CAS。文件输出端口取决于交付方式：
+   - **自动收集**（`delivery: "auto"`，Studio 新节点默认）：提示 CLI 将成果写入本次任务的 `deliverables/`。仅收集直属普通文件，按名称排序，最多 64 个；不递归，不收集链接、点开头的文件、常见临时文件等。即使只有一份也走 `files` → `sources`。文件组已连线时必须交付至少一份合格文件，否则上游节点失败（`INVALID_OUTPUT`）；未连线时允许只返回文本。
+   - **指定文件**（`named`）：`output_file` 必须是单个文件名，文件在本次任务根目录，走 `file` → `source`。优先匹配原名；省略扩展名时可匹配同名加一个扩展名的文件，与自动收集一样排除 `.tmp`、`.log`、`.key` 等候选。多个候选由用户选择，不再调用模型。写明 `.md` 时不能用 `.txt` 替代。未找到时报告文件验收失败（`INVALID_OUTPUT`）。
+   - **仅文本**（`text`）：不收集文件，不改变 CLI 工具授权范围。旧节点未设置 `delivery` 时，有文件名按“指定文件”，否则按“仅文本”运行。
+
+   切换交付方式时，Studio 会保留并标红不匹配的连线。切回原方式或修正连线后才能运行；宿主也会校验。关闭原生工具时仅支持文本交付。并行节点同时请求授权或选文件时，工作台按事件顺序逐项展示，每次应答只处理对应的请求。
+
+3. **授权范围是本次节点执行**，不是逐条命令。启动 CLI 前通过 `interaction_request` 请求确认，120 秒无人确认会超时；拒绝不启动，不能通过保存工作流预先批准。授权包括信任本次新建的任务目录，不修改全局信任配置。CLI 原生权限规则仍然有效。终端不转发按键，也不自动回答额外授权；若 CLI 要求进一步确认，任务可能等待至超时，可从顶部停止工作流。旧节点 `tools:false` 保持纯文本，可在检查器恢复；原有 `true` 不代表已授权。工作台仅应在可信本机使用，能访问宿主交互 API 的调用者也可以应答。独立工作目录不是 OS 沙箱；工具可能访问目录外的数据、联网或执行命令。不要对不可信文档、工作流或网关授予本机工具权限。
+4. 每次执行使用独立工作目录和临时 CLI 配置目录。工作目录留在运行工作区，结束时只清理临时配置。不自动引入个人凭据、MCP、技能、记忆或跨节点会话。回环 HTTP 桥使用随机端口与会话令牌，真实网关密钥不进入 CLI 环境、命令行或工作流。通过 Messages / Responses 转换工具定义、调用 ID、历史消息、结果及流式文本。仅在网关完整终态校验后交付工具调用，不将模型文本解释为命令。服务端专用工具（如 Responses 托管搜索）不是本机函数，不能映射的类型在事件中提示。
+5. 工具由 CLI 执行，没有旧桥的四轮上限；节点超时（默认 600 秒）、请求大小与取消机制仍生效。`node.log` 的 `data.kind` 标记 `agent.started` / `agent.turn` / `agent.tool_call` / `agent.tool_result` / `agent.completed`，按执行 ID 和 `call_id` 关联。取消时中止网关请求，并尝试终止运行器及子进程。
+
+   - 同一任务只启动一个 CLI。交互入口接收一次性任务标识，回环桥在用户消息中换回实际正文，避免正文出现在进程命令行或被解释成终端操作。终端中显示的是任务标识及 CLI 侧的模型别名，实际推理模型以工作台为准。Codex 标题请求不转发给网关。最终文本来自网关完成响应，不从终端画面提取。
+   - `agent.terminal` 为只读采样画面（`pty`）或标准输出（`pipe`）。在执行器中解析光标、擦除和颜色；只保存文本与样式，不转发原始控制包或 DSH 的 stderr。画面为 96 列、20 行，最多附带 24 行回滚。通常每 400 ms 采样，重复画面不入库，长任务限流。网页轮询刷新，回看不等同于逐帧录像。旧运行没有画面时显示执行记录。
+   - 终端会显示本地路径、命令、工具输出或文件内容。已知的网关密钥和临时桥令牌做脱敏处理，但无法识别文件中所有其他敏感信息。画面随运行事件入库，可被有权限读取运行历史的调用者访问；Studio 不把它推送给扩展面板。
+6. 离线回归：`pnpm test:e2e --filter=agent-protocol.mjs` 和 `pnpm test:e2e --filter=agent-delivery.mjs`。集成验收：由调度器创建独立测试宿主，运行 `pnpm test:agent --filter=agents-ui`。使用四个真实 CLI 和模拟 KEMO 服务，验证原生写文件、同名选择、文件组交接、凭据隔离、授权与取消，不验证线上付费模型。
 
 #### 4.5.1 Agent 节点内交互：执行过程中 `interact()`（Phase 3）
 
@@ -346,7 +369,7 @@ module.exports = async function echoAgent({ inputs, config, log, interact }) {
 - 节点级开关放在模块节点 `config`（如 `{ "confirm": true, "title": "..." }`），无需新增端口或清单字段；
 - 运行器贡献的 `capabilities.interaction` 应声明为 `"supported"`；
 - 交互标题/字段/提交按钮完全由运行器传入的 `schema` 决定，Studio 与外部 API 按同一契约渲染/提交；
-- 回归用例：`node tools/e2e/agent-interact-demo.mjs`（批准/驳回双路径：挂起 → 决策 → 继续 → 下游报告产物）。
+- 回归用例：`pnpm test:e2e --filter=agent-interact-demo.mjs`（批准/驳回双路径：挂起 → 决策 → 继续 → 下游报告产物）。
 
 ### 4.6 节点级缓存：把纯函数模块标记为 `cacheable`（Phase 2）
 
@@ -362,7 +385,7 @@ module.exports = async function echoAgent({ inputs, config, log, interact }) {
 - 每次命中额外发出 `node.cache_hit`（`payload.cache_key` 为 64 位 sha256、`payload.module_ref`）；
 - 只对声明 `cacheable` 的模块生效；要求模块是**纯函数式**（相同输入 + 配置得到相同输出，且不依赖隐藏状态/时间/外部随机源）；
 - 服务端以 SQLite 表 `node_cache` 持久化（WAL），缓存只是派生数据：直接清空该表即可整体失效；
-- 参考实现：内置 `text-tools` 0.2.0 的 `upper` 模块；回归用例 `node tools/e2e/cache-demo.mjs`（同输入第二次命中、输入变化失效）。
+- 参考实现：内置 `text-tools` 0.2.0 的 `upper` 模块；回归用例 `pnpm test:e2e --filter=cache-demo.mjs`（同输入第二次命中、输入变化失效）。
 
 ### 4.7 多模态资产：媒体端口、上传与预览（Phase 2）
 
@@ -375,6 +398,7 @@ return { report: { staged_file: 'report.md', file_name: 'report.md', mime_type: 
 return { file: { asset_id: 'sha256:…', mime_type: 'image/png', size_bytes: 70, file_name: '像素.png' } }
 ```
 
+- 本地进程使用 `file` 输入时，若模块包和执行器包都声明了 `workspace.read`，可用 `context.assets[inputs.source[0].value.asset_id]` 取文件（示例端口名 `source`）。`path` 是经过摘要校验的临时副本，`size_bytes` 来自实际字节；按只读使用，执行结束即回收，不能把路径当持久引用。HTTP 执行器不接收这些路径。
 - 运行结束发 `node.artifact`：`{ artifact_id, asset_id, port_id, mime_type?, size_bytes?, file_name? }`；Studio 控制台自动渲染 `.artifact-preview`（图片/音视频内联，其他类型下载）。
 - `GET /api/assets?limit=`、`POST /api/assets?file_name=`（原始字节，上限 64 MiB）、`GET /api/assets/{id}`、`GET /api/assets/{id}/content`（流式 + `Range`/206/416 + immutable 缓存 + `filename*` 下载头）、`DELETE /api/assets/{id}`（被引用返回 409）、`POST /api/assets/gc?grace_seconds=&dry_run=`，详见 `docs/KEMO-HTTP-API.md`。
 - 资产治理：资产总量受 `KEMO_ASSET_QUOTA_BYTES`（默认 512 MiB）限制，超配额上传返回 413 `asset_quota_exceeded`；GC 会保留仍被工作流/运行/节点输出/事件引用的资产，只回收超过宽限期的未引用资产。
@@ -386,7 +410,7 @@ return { file: { asset_id: 'sha256:…', mime_type: 'image/png', size_bytes: 70,
 
 宿主选择文件 → 上传资产库 → 把 `{ asset_id, mime_type, size_bytes, file_name }` 扁平合并进节点 `config`，并回 `action_result`。
 - 参考实现：`extensions/builtin/media-tools`（`asset_input` 透传 `AssetRef` + `file_info` 读取摘要 + `ui/asset-panel.html` 上传/预览面板）；
-  回归用例 `node tools/e2e/multimodal-demo.mjs`（API）与 `multimodal-ui.mjs`（Studio 预览）。
+  回归用例 `pnpm test:e2e --filter=multimodal-demo.mjs`（API）与 `multimodal-ui.mjs`（Studio 预览）。
 
 ### 4.8 故障恢复：可重试错误与 `limits.max_retries`（Phase 2）
 
@@ -403,7 +427,7 @@ return send({ type: 'error', request_id, error: { code: 'TRANSIENT', message: '�
 
 - 内核收到 `retryable` 错误后发出 `node.state_changed → retrying` 与 `node.retry_scheduled`（`{attempt, delay_ms, error}`），指数退避（100ms 起、1s 封顶）后重新拉起执行器；`node.started.attempt` 记录第几次尝试（1 起）。
 - 只有成功尝试的输出、`control` 与 `node.artifact` 会进入下游与运行记录；预算耗尽按普通失败处理（只发一次 `node.failed`，错误保留 `retryable` 与执行器原因）。
-- 参考实现：`extensions/builtin/text-tools` 的 `flaky` 模块（`config.behavior.fail_times` 注入瞬时失败）；回归用例 `node tools/e2e/retry-demo.mjs`。
+- 参考实现：`extensions/builtin/text-tools` 的 `flaky` 模块（`config.behavior.fail_times` 注入瞬时失败）；回归用例 `pnpm test:e2e --filter=retry-demo.mjs`。
 
 ### 4.9 资源调度：模块级并发上限（Phase 2）
 
@@ -420,7 +444,7 @@ return send({ type: 'error', request_id, error: { code: 'TRANSIENT', message: '�
 
 工作流侧可用 `WorkflowDocument.metadata.limits.max_parallel`（1–16）限制单次运行内同时执行的节点数；宿主侧 `KEMO_MAX_CONCURRENT_RUNS`（默认 4）限制同时推进的运行数，超出者在 `created` 状态排队。
 
-- 参考实现：内置 `text-tools` 的 `slow` 模块（`modules/slow.js` 按 `config.ms` 延迟）；回归用例 `node tools/e2e/scheduling-demo.mjs`（模块串行化、工作流并发上限校验、二级宿主运行排队）。
+- 参考实现：内置 `text-tools` 的 `slow` 模块（`modules/slow.js` 按 `config.ms` 延迟）；回归用例 `pnpm test:e2e --filter=scheduling-demo.mjs`（模块串行化、工作流并发上限校验、二级宿主运行排队）。
 - 注意：`max_concurrency` 是**进程级信号量**，覆盖同一宿主内所有运行；重启宿主后按当前清单重建。
 
 ### 4.10 子工作流：把一个完整工作流注册为模块（Phase 2）
@@ -469,27 +493,24 @@ return send({ type: 'error', request_id, error: { code: 'TRANSIENT', message: '�
 - 绑定端口不得已有数据入边（输入由外层播种）；内层目前只支持纯数据工作流（控制边/回环/嵌套子工作流会被拒绝）。
 - `max_depth`（1–8，默认 4）限制嵌套层级（当前内层不允许再嵌子工作流，深度预算为后续演进保留）；`max_nodes`（默认 200）限制内层节点数。
 - 内层节点事件使用 `外层节点.` 前缀（例如 `pipe.upper`）；顶层运行报告中只登记外层节点。
-- 参考实现：内置 `text-tools` 的 `text_pipeline` 模块（`workflows/pipeline.json` = `upper→lower`）；回归用例 `node tools/e2e/subworkflow-demo.mjs`。
+- 参考实现：内置 `text-tools` 的 `text_pipeline` 模块（`workflows/pipeline.json` = `upper→lower`）；回归用例 `pnpm test:e2e --filter=subworkflow-demo.mjs`。
 
-### 4.11 扩展市场：把包交给宿主"安装"（Phase 2/3）
+### 4.11 从本地导入组件包
 
-扩展市场（Phase 3 前置形态）不引入新契约：**它只是一个本地市场目录 + 安装/卸载动作**，安装后的包与内置包走同一套清单与权限声明。最小步骤：
+在 Studio 的「模块库 → 导入注册包」选择一个根目录含 `kemo.manifest.json` 的文件夹。压缩包请先解压。有必需依赖时可继续选择依赖包文件夹，整组预览和提交。点击「预览权限」时才把包内文件发送给当前宿主；宿主不读取浏览器提供的绝对路径，也不向第三方查询或下载组件。
 
-1. 把可分发包放到市场目录内，例如 `market/packages/hello-kemo/`（`kemo.manifest.json` + `runner.js` + `modules/*.js`）。
-2. 在市场目录 `market/catalog.json` 登记条目：`id`、`package_id`、`version`、`path`（相对市场目录）、`display`、`permissions`、`tags`、`verified`。
-3. `kemo market list` 查看安装状态；`kemo market install hello-kemo --repo-root . --data-dir <dir>` 安装（复制到 `<data-dir>/extensions/<package_id>` 并重载注册中心）。
-4. 用 `kemo extensions` 或 `GET /api/extensions` 确认包已注册（`source:"user"`）；之后即可在 Studio/HTTP 工作流里引用它的模块。
-5. `kemo market uninstall <package_id>` 卸载；卸载后依赖该模块的既有工作流静态校验会失败（模块未注册），需先改工作流。
+确认包名、版本、声明权限和来源后点击「确认安装」。预览和安装阶段只解析清单、校验依赖和策略，不执行包内脚本。**组件包可以包含可执行代码，摘要只校验两次提交内容一致，不证明来源可信。** 请只选择整理好的分发目录，避免包含私有文件、密钥或开发依赖。每次最多 16 个包、1024 个文件，合计 32 MiB。
 
-Studio 等价入口：顶栏"市场"打开 `MarketPanel`，直接浏览条目、安装/卸载；面板只调用上述 HTTP API，安装后调色板与检查器立即使用新注册快照。
+离线 CLI 使用同一校验和安装流程。以测试样本为例（不要与正在运行的宿主共用数据目录）：
 
-要点：
+```sh
+kemo package install tools/e2e/fixtures/hello-kemo --dry-run
+kemo package install tools/e2e/fixtures/hello-kemo --confirm
+kemo extensions
+kemo package uninstall kemo.demo.hello-kemo
+```
 
-- 市场条目只是索引；安装前会校验清单 `id/version` 与条目一致、路径必须在市场目录内、目标不存在；注册失败会自动回滚删除安装目录。
-- 只允许卸载 `<data-dir>/extensions/` 下的用户安装包；内置/开发包（`source:"builtin"`/`"dev"`）拒绝卸载。
-- `verified` 是展示元数据，不代表权限放宽——执行器仍受 `process.spawn` 等门约束。
-- 参考实现：`market/packages/hello-kemo`（执行器 + `greet` 模块）；回归用例 `node tools/e2e/market-demo.mjs`。
-
+可一次传入多个文件夹；不带 `--confirm` 只预览。目标固定为 `<data-dir>/extensions/<package_id>`，已有同名包不覆盖。面板仅列出用户安装的包，卸载会令仍引用该包的工作流无法通过校验。工作流文件另从资源管理器导入，不附带安装代码。回归：`pnpm test:e2e --filter=packages`。
 
 #### 依赖与独立界面组件
 
@@ -509,7 +530,7 @@ Studio 等价入口：顶栏"市场"打开 `MarketPanel`，直接浏览条目、
 
 同包引用也使用完整标识，无需声明自身依赖。跨包引用要求显式声明；可选组件不可用时跳过对应挂载。组件的 `entry` 和 `component` 二选一。界面来自提供包的 `ui/`，初始化属性读取 `init.context.props`，实例配置读取 `init.context.config`，二者不合并。引用组件默认没有数据权限；宿主按声明限制读写配置、读端口、运行状态和事件等能力。完整双节点示例与浏览器断言见 `tools/e2e/registry-ui.mjs`。
 
-启动、重载不会联网安装。CLI 先执行 `kemo market install <entry_id> --dry-run`，确认后使用 `--with-dependencies`；服务运行时请从 Studio 或 HTTP API 操作相同数据目录。包依赖冲突不会隐式升级或覆盖。重载失败保留原快照；运行期间不能卸载包、更换现有包版本或更改现有模块并发上限。卸载成功返回可恢复路径。移动文件失败时会尝试逆序回滚；意外断电不具备跨目录事务保证。
+启动、重载不会联网安装。服务运行时请从 Studio 或 HTTP API 操作相同数据目录。包依赖冲突不会隐式升级或覆盖。重载失败保留原快照；运行期间不能卸载包、更换现有包版本或更改现有模块并发上限。卸载成功返回可恢复路径。移动文件失败时会尝试逆序回滚；意外断电不具备跨目录事务保证。
 
 ### 4.12 本地模型服务：`model` + `api_adapter` 贡献（Phase 3）
 
@@ -555,7 +576,7 @@ Studio 等价入口：顶栏"市场"打开 `MarketPanel`，直接浏览条目、
 1. **只允许官方通道包**：宿主校验包目录摘要（`KEMO_GATEWAY_PACKAGE_SHA256`，构建产物计算值）与清单身份；生产环境不接受非官方 `api_adapter`。包内适配器必须声明 `protocol:"kemo-gateway-v2"`，模型贡献必须声明 `declarative_only:true`（声明式描述，不携带可执行端点）。
 2. **模型目录由宿主注入**：`GET /api/models` 实时聚合网关 `/model/models`；`POST /api/models/probe` 固定使用官方适配器，节点/前端不得提供 `base_url`/`api_key`（保存与运行期均拒绝），密钥只在宿主进程环境（`KEMO_GATEWAY_API_KEY`）与子进程注入的 `KEMO_GATEWAY_API_KEY` 中。
 3. **远程执行器禁用**：`transport:"http"` 的 `execute` 派发在独占模式被拒绝（`gateway_http_transport_disabled`），本地 `process` 执行器仍可用于包内脚本/agent 逻辑，但任何模型调用必须经官方适配器。
-4. **市场策略**：安装动作会读取包内清单并调用同一策略校验；非官方协议包安装返回 422 并回滚。
+4. **本地安装策略**：安装动作会读取包内清单并调用同一策略校验；非官方协议包安装返回 422 并回滚。
 5. **旧工作流迁移**：`kemo migrate gateway-policy --data-dir <dir> [--dry-run]` 输出逐工作流/节点问题报告（类型、风险、是否可自动迁移）；自动删除节点 `api_key`、移除指向官方 origin 的 `base_url`，非官方 `base_url` 保留并标记人工处理，本地模型/远程执行器模块标记人工迁移；迁移后运行期按新策略校验。
 
 已知边界：策略不能证明宿主自身未被篡改；L3（OS 级读取隔离）尚未交付，强合规声明需配合签名发布与最小权限运行。开发与 E2E 需显式 `KEMO_GATEWAY_ONLY=false`（本地模型/远程计算夹具包也仅在此模式可用）。

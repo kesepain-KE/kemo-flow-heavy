@@ -39,7 +39,7 @@
 - `module.limits.max_concurrency`（1–32，默认不限）：模块级全局并发上限。内核按模块引用在所有运行/分支间共享信号量（`ModuleGovernor`），超出时节点在启动执行器前排队；已有任务持有旧快照时复用同一信号量并拒绝并发上限变更。与工作流级并发上限（§4）叠加生效。
 - `executor` 必备：`languages`、`transport`（Phase 0/1 仅 `process`；Phase 3 增加 `http`，见 §3）、`protocol`（必须等于执行器协议常量）、`entry`。
 - `script` 必备：`language`、`entry`、`executor`；模块以 `implementation:{ "type":"script", "script":"<pkg>/<script-id>" }` 引用。执行时工作目录取脚本所在包根，`binding.entry` 取脚本 `entry`，执行器仍是 `script.executor`，`args` 合并脚本与模块实现两处声明（脚本优先）。
-- `agent_runtime` 必备：`execution.executor`、`execution.entry`；模块以 `implementation:{ "type":"agent_runtime", "runtime":"<pkg>/<runtime-id>" }` 引用。执行时工作目录取运行器所在包根，`binding.entry` 取 `execution.entry`，执行器取 `execution.executor`，`args` 合并运行器与模块实现两处声明（运行器声明在前）。注册中心快照在 `agent_runtimes` 中暴露运行器及其能力声明；宿主无任何 agent 专属执行逻辑。
+- `agent_runtime` 必备：`execution.executor`、`execution.entry`；模块以 `implementation:{ "type":"agent_runtime", "runtime":"<pkg>/<runtime-id>" }` 引用。可选的 `implementation.runtime_choices` 是包含默认运行器的白名单，节点的 `config.agent` 只能使用已登记的选项名。执行时工作目录取运行器所在包根，`binding.entry` 取 `execution.entry`，执行器取 `execution.executor`，`args` 合并运行器与模块实现两处声明（运行器声明在前）。注册中心快照在 `agent_runtimes` 中暴露运行器及其能力声明；宿主无任何 agent 专属执行逻辑。
 - `subworkflow`：模块以 `implementation:{ "type":"subworkflow", "workflow":"workflows/pipeline.json", "version":"1.0.0", "max_depth":4, "max_nodes":100 }` 引用**包根内**的工作流文件（拒绝绝对路径与 `..`）；版本锁定要求文档 `metadata.version` 与声明一致，否则拒绝执行；内层暂只支持纯数据工作流（含控制边/回环/嵌套子工作流即拒绝）。输入输出绑定写在内层 `metadata.subworkflow.inputs/outputs`：`{"<外层端口>":{"node":"<内层节点>","port":"<内层端口>"}}`——外层输入播种到内层目标端口（该端口不得已有数据入边），外层输出按绑定从内层节点输出端口收集。内层按自身拓扑顺序串行执行，事件节点 ID 加 `外层节点.` 前缀；`max_depth`（1–8，默认 4）与 `max_nodes`（默认 200）为硬预算。
 - `ui_component` 必须声明 `bridge = kemo.contracts/ui-bridge/v1`。快照导出 `ui_components`；挂载通过 `component` 引用，独立属性 `props` 按提供方的 `props_schema` 校验。
 - `model` 必备：`provider`、`model`；可选 `declarative_only`（布尔，生产独占模式要求官方模型贡献声明 `true`，表示该模型只有声明式元数据、不携带可执行端点）、`modalities`（`{input,output}` 数组，取值 text/image/audio/video）、`context_window`、`max_output_tokens`、`capabilities`（`structured_output`/`tool_calling`/`reasoning`/`streaming`，枚举 `supported|unsupported|unknown`）、`params_schema`（JSON Schema）、`secret_refs`、`ui`。注册中心快照在 `models` 中聚合；核心不内置任何模型协议或推理实现。
@@ -73,6 +73,8 @@
 5. 内核发 `shutdown`，执行器回 `shutdown_ack` 后退出。
 
 常驻复用（Phase 3，`capabilities.resident`）：清单 executor 或 `hello.capabilities` 声明 `resident: true` 时，内核可复用同一执行器进程完成多次 `execute`（握手只做一次），按 `(<executor-ref>, <program>)` 缓存，空闲超过 `KEMO_RESIDENT_IDLE_SECS`（默认 60）后丢弃重建；失败会话直接丢弃。单次 `execute` 的 `cancel`/`interaction_request`/`result` 语义不变，执行器须在每个 `execute` 开始时重置模块级状态。参考 `docs/KEMO-EXTENSION-GUIDE.md` §3 与 `tools/e2e/resident-demo.mjs`。
+
+宿主按注册表快照隔离常驻进程池。成功发布新快照后，新运行从空池开始，不会复用旧进程；进行中的运行仍使用原池，最后一个旧快照释放时回收其空闲进程。
 
 远程 HTTP 传输（Phase 3，`transport=http`）：清单 executor 的 `entry` 为远程端点（字面量 `http://…` 或 `env:VAR`），内核把 `execute` 消息（额外带 `"type":"execute"`，其余字段同 NDJSON 传输）作为 JSON `POST` 到端点，并把响应 `{ "protocol":"kemo.contracts/executor/v1", "request_id":"...", "messages":[...] }` 按执行器协议消息流处理（`log`/`progress`/`result`/`error`；交互类消息不支持）。一次请求/响应即一次执行：不建立常驻会话，`capabilities.resident`/`interaction`/`cancel` 对 http 传输无效。响应必须非 chunked（`Content-Length` 或连接关闭定界）、上限 8 MiB；连接失败/超时为可重试的 `EXECUTOR_UNAVAILABLE`/`EXECUTOR_TIMEOUT`，协议问题为 `EXECUTOR_PROTOCOL_ERROR`。端点/鉴权/示例见 `docs/KEMO-REMOTE-EXECUTOR.md`。
 
@@ -150,12 +152,10 @@ Phase 0 冻结契约与运行时校验（`crates/contracts/src/ui.rs`）。Phase
 - `process.spawn` 权限为 Phase 0 唯一强制门；其余权限按契约记录，供 Phase 1 的治理层使用。
 - 生产独占策略（`KEMO_GATEWAY_ONLY=true`，缺省）：宿主只接受官方通道包（包摘要 + `kemo-gateway-v2` 协议），`transport:"http"` 远端执行器禁用，节点/前端不得携带网关 `base_url`/`api_key`（保存 403、运行期再校验），运行期模型必须在宿主实时目录内（目录不可用/为空时拒绝运行）；网关地址、密钥与包摘要仅由宿主启动环境注入，不进入文档、快照或前端。策略在宿主进程内无法自证宿主未篡改；OS 级读取隔离（L3）未交付，强合规需叠加签名发布、最小权限与审计。
 
-## 8. 扩展市场（安装形态）
+## 8. 本地组件包
 
-扩展市场是**分发形态**而非新契约：市场目录（`market/catalog.json`，可用 `KEMO_MARKET_CATALOG` 覆盖）只做索引，条目字段 `id/package_id/version/display/description/publisher/path/permissions/tags/verified`；安装时把条目 `path` 指向的包目录复制到 `<data-dir>/extensions/<package_id>`，随后重新扫描扩展根并原子替换注册中心。约束：
+组件包沿用注册包契约。浏览器只向当前宿主提交包内相对路径和文件内容；CLI 可直接选择本机文件夹。两者共用清单、依赖、权限、网关策略和候选注册状态校验。
 
-1. 安装目标固定为用户扩展根，不接受任意目标路径；市场条目路径必须位于市场目录内（canonicalize 校验）。
-2. 清单 `id/version` 必须与条目一致；安装后必须确实注册成功，否则回滚删除安装目录（422 `package_invalid` 携带清单错误）。
-3. 同名包已存在返回 409；卸载只允许 `<data-dir>/extensions/` 下的用户安装包（内部/开发包返回 404，越界 400）。
-4. 安装后的包与内置包走同一套契约与权限声明；`source` 标记为 `user`，`verified` 只是市场展示元数据，**不改变信任边界**——权限仍由清单声明、宿主按 `process.spawn` 等门强制。
-5. 市场操作与重载共用候选注册状态校验和发布逻辑；运行中的快照阻止卸载。
+1. 安装目标固定为 `<data-dir>/extensions/<package_id>`；拒绝路径穿越、重名和覆盖。依赖须已安装，或与主包一起提供，不自动下载。
+2. HTTP 安装必须确认预览中的完整包列表和内容摘要。摘要不代表签名或授信。来源标为 `user`，仍受宿主权限检查。
+3. 安装成功后才发布注册快照，失败尝试逆序回滚。卸载仅针对用户包；有运行中任务或仍被其他包强依赖时拒绝卸载。成功时返回可恢复目录。

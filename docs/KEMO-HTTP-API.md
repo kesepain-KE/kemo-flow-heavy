@@ -1,6 +1,6 @@
 # KEMO HTTP API（Phase 0–3）
 
-Base URL：`http://127.0.0.1:8790`（`kemo serve --host --port` 可改）。所有请求/响应均为 `application/json`。
+Base URL：`http://127.0.0.1:8790`（`kemo serve --host --port` 可改）。除文件传输和静态资源等接口外，请求/响应使用 `application/json`。
 Studio 静态资源与 API 同端口托管；未构建前端时只提供 API。
 
 统一错误信封：
@@ -11,7 +11,24 @@ Studio 静态资源与 API 同端口托管；未构建前端时只提供 API。
 
 常见 `code`：`bad_request`、`not_found`、`conflict`、`internal_error`；校验类错误另见 `graph_invalid` / `run_not_active`；独占模式（KEMO Gateway only）另有 `gateway_policy_violation`、`gateway_key_in_node_forbidden`、`gateway_key_in_probe_forbidden`、`gateway_origin_override_forbidden`、`gateway_model_unavailable`、`gateway_catalog_unavailable`、`gateway_catalog_empty`、`gateway_catalog_protocol_error`、`gateway_catalog_auth_error`、`gateway_not_configured`、`gateway_protocol_mismatch`、`gateway_package_not_official`。
 
-> 独占模式：宿主以 `KEMO_GATEWAY_ONLY=true` 启动时，只接受官方 `kemo.builtin.kemo-gateway` 注册包声明的 `kemo-gateway-v2` 适配器与 Kemo Protocol 2.0；网关地址、密钥、模型目录都由宿主进程配置/注入，客户端（前端与工作流）不能覆盖。启动要求见文末「独占模式与迁移」。
+> 独占模式：宿主以 `KEMO_GATEWAY_ONLY=true` 启动时，只接受官方 `kemo.builtin.kemo-gateway` 注册包声明的 `kemo-gateway-v2` 适配器与 Kemo Protocol 2.0；网关地址、密钥、模型目录都由宿主进程配置/注入，客户端（前端与工作流）不能覆盖。启动要求见[统一配置](KEMO-CONFIGURATION.md)。
+
+## 工作台认证
+
+静态登录界面和健康检查可在登录前加载。除 `/api/health` 和下表中的认证端点外，业务 API 一律经过会话校验，包括扩展 UI、资产下载和 Windows 本地保存接口。配置见[工作台访问认证](KEMO-CONFIGURATION.md#工作台访问认证)。
+
+| 方法 | 路径 | JSON 请求体 |
+|---|---|---|
+| GET | `/api/auth/status` | 无。读取所需步骤，不创建会话 |
+| POST | `/api/auth/token` | `{"token":"…"}` |
+| POST | `/api/auth/login` | `{"username":"…","password":"…"}` |
+| POST | `/api/auth/logout` | 空或 `{}`；撤销当前会话或第一步票据 |
+
+成功响应：`{stage,token_enabled,user_enabled,username,expires_ms}`。客户端按服务端 `stage` 展示 `token`、`user` 或 `ready`。未完成认证时不返回用户名；`expires_ms` 表示剩余毫秒数，无票据时为 null。启用双认证时第一步仅获得 5 分钟的临时票据；第二步成功时消费原票据并轮换 ID。仅使用服务端内存中的随机会话，不接受 URL 令牌。HTTP 客户端需维护 Cookie，浏览器使用同源请求即可。Cookie 为 HttpOnly、SameSite=Strict、Path=/api，可设置 Secure。
+
+- 401 `authentication_required`：业务接口需要完成验证；401 `invalid_credentials`：当前步骤验证失败。409 `auth_stage`：阶段不符，重新读取状态。403 `origin_forbidden`：来源不符。
+- 同一连接来源 IP 在同一阶段的 5 分钟窗口内累计失败 5 次后，窗口内后续尝试返回 429 `auth_limited`；成功会清除此阶段的失败计数。不从客户端声明的转发头推断 IP。代理下多个客户端可能共享限额。
+- 退出登录与停止工作流是不同操作；宿主重启使旧票据失效。工作流仍由宿主按原有策略执行或接续。
 
 ## 1. 健康与契约
 
@@ -95,7 +112,7 @@ Studio 静态资源与 API 同端口托管；未构建前端时只提供 API。
 }
 ```
 
-目录缓存默认 30s（`KEMO_GATEWAY_CATALOG_TTL_SECONDS`），单飞刷新；网关不可达/鉴权失败返回 503 `gateway_catalog_unavailable` / 502 `gateway_catalog_auth_error`，目录为空返回 503 `gateway_catalog_empty`。前端模型选择器使用 `models[].id`（仅 `task=llm`）。
+目录缓存默认 30s（`KEMO_GATEWAY_CATALOG_TTL_SECS`），单飞刷新；网关不可达/鉴权失败返回 503 `gateway_catalog_unavailable` / 502 `gateway_catalog_auth_error`，目录为空返回 503 `gateway_catalog_empty`。前端模型选择器使用 `models[].id`（按 `llm / embedding / rerank` 匹配节点任务）。
 
 **开发模式（默认）**——聚合注册包声明的静态模型与适配器：
 
@@ -137,37 +154,25 @@ curl -s -X POST http://127.0.0.1:8791/api/models/probe -H 'content-type: applica
 curl -s http://127.0.0.1:8790/api/packages/kemo.builtin.text-tools/ui/constant-editor.html
 ```
 
-### 扩展市场（Phase 2/3）
+### 本地组件包
 
-市场目录是一个 JSON 文件（默认 `<repo>/market/catalog.json`，环境变量 `KEMO_MARKET_CATALOG` 可覆盖）。
+`GET /api/extensions` 的 `packages` 中，`source: "user"` 表示本地用户包。没有远程索引、下载或发布接口。
 
-#### GET /api/market
+#### POST /api/packages/plan
 
-列出市场条目并标注安装状态与信任来源：
-
-```json
-{ "catalog_path": "E:\\...\\market\\catalog.json",
-  "entries": [ { "id": "hello-kemo", "package_id": "kemo.demo.hello-kemo", "version": "0.1.0",
-                 "display": { "name": "Hello KEMO" }, "description": "...", "publisher": "KEMO",
-                 "permissions": ["process.spawn"], "tags": ["demo"], "verified": false,
-                 "installed": false, "installed_version": null, "source": null, "trust": null } ] }
-```
-
-`GET /api/market` 只读市场目录与当前注册快照，不修改任何状态；市场目录缺失返回 404。
-
-#### POST /api/market/plan
-
-请求 `{"entry_id":"hello-kemo"}`。响应 `install` 列出拟安装的条目、包 ID、版本和权限，`satisfied` 列出已满足引用，`optional` 列出不安装的可选依赖。此接口不写安装目录。批量安装时将用户确认过的完整 `install` 数组原样传为下方接口的 `confirmation`，计划变化或缺失确认返回 409。
-
-#### POST /api/market/install
+发送一个或多个文件夹的文件内容，每个包必须包含根清单。以下为结构示意，实际请求请用完整文件的标准 Base64：
 
 ```json
-{ "entry_id": "hello-kemo" }
+{"packages":[{"files":[{"path":"kemo.manifest.json","base64":"..."},{"path":"modules/greet.js","base64":"..."}]}]}
 ```
 
-安装时重新规划，对照确认内容，复制到发现目录外暂存。整组包提交后重新加载并验证来源、清单、依赖和宿主策略，成功才发布注册表与并发治理器。失败逆序恢复到暂存区；422 表示契约、依赖或策略不满足，409 表示冲突。响应保留 `installed`、`package_id`、`version`、`governor`、`extensions`，另含 `plan`。只有单包安装允许省略确认。
+文件路径按包根相对路径填写，用 `/` 分隔，不接受宿主路径、URL、目录穿越、重复文件或特殊设备名。每次最多 16 个包、1024 个文件、32 MiB 原始内容。预览只在发现根以外临时校验，不安装、不执行。响应 `install` 数组包含 `package_id/name/version/permissions/sha256`，`satisfied` 列出已满足的依赖，`optional` 列出缺少的可选依赖。
 
-#### POST /api/market/uninstall
+#### POST /api/packages/install
+
+再次提交同一份 `packages`，并将用户确认的完整 `install` 数组作为同级 `confirmation` 字段。任何包的文件路径或内容变化均需重新确认，单包也不能省略确认。整组安装、重载、校验通过才发布新快照，否则逆序回滚。422 表示契约、依赖或策略不满足，409 表示冲突或确认不匹配。响应含 `installed`、首包的 `package_id/version/root`、`plan`、`governor` 和 `extensions`。
+
+#### POST /api/packages/uninstall
 
 ```json
 { "package_id": "kemo.demo.hello-kemo" }
@@ -175,18 +180,36 @@ curl -s http://127.0.0.1:8790/api/packages/kemo.builtin.text-tools/ui/constant-e
 
 只允许卸载 `<data-dir>/extensions/` 下的用户安装包（canonicalize 后校验父目录）；内置/开发包返回 404，越界目标返回 400。有强依赖或运行中任务时返回 409。成功将包移至发现根之外，响应中的 `recovery_path` 为可恢复位置。成功响应 `{ "uninstalled": true, "package_id": "...", "removed_path": "...", "governor": {...}, "extensions": {...} }`。
 
-CLI 等价命令：`kemo market list|install <entry_id>|uninstall <package_id> --repo-root . --data-dir <dir>`。
+离线命令和样本见[扩展开发指南](KEMO-EXTENSION-GUIDE.md)。
 
 ## 3. 工作流
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/workflows` | `{ "workflows": [ {id,name,description,revision,node_count,edge_count,updated_at} ] }` |
-| POST | `/api/workflows` | body `{ name?, description? }` → `{ "workflow": WorkflowDocument }` |
+| POST | `/api/workflows` | body `{ name?, description?, parent? }`（parent 为目标文件夹 ID，省略为根目录） → `{ "workflow": WorkflowDocument }` |
 | GET | `/api/workflows/{id}` | `{ "workflow": WorkflowDocument }` |
 | PUT | `/api/workflows/{id}` | body 为完整 `WorkflowDocument`；`id` 以路径为准，`created_at` 继承旧值 → `{ "workflow": {...}, "revision": N }` |
-| DELETE | `/api/workflows/{id}` | `{ "deleted": true }` |
+| DELETE | `/api/workflows/{id}` | 移入回收站，返回 `{ "deleted": true }`；未结束的运行会阻止删除 |
 | POST | `/api/workflows/{id}/validate` | 不落库的静态校验 |
+
+### 逻辑资源目录与回收站
+
+`GET /api/resources` 返回 `{ resources: [...] }`。每项包含 `id, name, folder, parent_id, trash_root, deleted_at, created_at, updated_at, revision, node_count, edge_count`。`folder` 为布尔值，工作流的资源 ID 就是工作流 ID。`parent_id: null` 表示根目录。`trash_root` 非空时仅在回收站可见，同一批子树成员指向各自被删除的根；回收站顶层项满足 `trash_root === id`。普通工作流列表、打开、更新和新运行均排除回收站项目。
+
+`POST /api/resources` 传入以下 JSON 操作，成功返回 `{ ids: [...] }`。同一操作在一个事务中完成，冲突返回 `409 resource_conflict`。目录层级含叶节点最多 64 层。移动不会递增文档版本。
+
+| action | 其余参数 | 行为 |
+|---|---|---|
+| `folder` | `name, parent` | 新建文件夹；所有目标 parent 都允许 null，表示根目录 |
+| `rename` | `id, name` | 重命名，工作流内容版本递增 |
+| `move` / `copy` | `ids, parent` | 去重父子选择；禁止目标为自身或子目录；副本使用新 ID |
+| `trash` / `purge` | `ids, expected` | expected 为确认过的完整子树 ID 数组；成员变化则拒绝。purge 只接受回收站根项目，永久删除定义，保留历史 |
+| `restore` | `ids` | 恢复到原父目录，原目录不可用时回到根目录 |
+| `restore_to` | `ids, parent` | 恢复到指定位置 |
+| `import` | `items, parent` | 导入下述包中的 items，生成新 ID；导入工作流执行与保存一致的网关策略检查 |
+
+`POST /api/resources/export` 请求 `{ ids: [...] }`，返回 `{ format: "kemo.resources/v1", items: [...] }`。每项为 `{ kind: "folder", name, parent }` 或 `{ kind: "workflow", document, parent }`。**包内** parent 是前面某个文件夹的零基下标，顶层为 null；不是数据库 ID。导出只包含目录和已保存的定义，不包含资产、扩展本体和历史。
 
 `WorkflowDocument`：
 
@@ -225,7 +248,37 @@ CLI 等价命令：`kemo market list|install <entry_id>|uninstall <package_id> -
 
 ## 4. 运行
 
+### GET /api/workflows/{id}/timer
+
+读取已保存的宿主计划，返回 `{"timer":null}`（未启用）或 `{"timer":{"next_at":1797469200000,"last_run":null,"notice":null}}`。`next_at` 为 Unix 毫秒，已结束的一次性计划为 null；`last_run` 为最近定时运行 ID，`notice` 表示错过、已有活动任务或启动失败。受工作台认证保护。
+
+计划随工作流 PUT 原子更新。`kemo.builtin.text-tools/timer` 节点默认关闭；`config.enabled=true` 后配置 `mode=daily` + `time="09:00"`（宿主时区）、`mode=interval` + `minutes=60`（1–525600 整数）或 `mode=once` + `at`（未来 RFC 3339 时刻，含时区）。同一工作流只能启用一个计划。定时创建的 `run.created.payload.trigger` 为 `timer`，使用和手动运行相同的校验、快照、审批、事件与取消入口。实际触发与下一时刻登记同事务提交，超过或等于 60 秒的延迟不补发。活动运行会阻止本次定时触发，但不禁止显式手动运行。
+
+### GET /api/workflows/{id}/artifacts
+
+`node_id` 可选，`limit` 默认 40、范围 1–100，`offset` 默认 0。可传 `trashed=true` 单独查询资产回收站，默认只查未回收文件。返回 `{ events, has_more, trashed }`，仅包含该工作流的 `node.artifact` 事件，按运行时间与序号倒序。根据事件的 `asset_id` 使用资产内容接口下载。
+
+### POST /api/artifacts/trash
+
+请求 `{ trashed: true, items: [{ kind: "file", workflow_id, run_id, seq }] }` 移入回收站，`trashed: false` 恢复到原位置。整次运行使用 `{ kind: "run", workflow_id, run_id }`，包括当时尚未翻页显示的产物，不影响之后新增的文件。一次 1–1000 项，按事务验证工作流归属和产物事件，返回 `{ changed }`（实际改变的文件数）。标记绑定运行 ID 与事件序号，不删除原事件、共享资产内容或已导出的文件。
+
+### POST /api/artifacts/save
+
+Windows 回环监听时 `GET /api/health` 返回 `native_export: true`。本机同源页面可手动 `POST /api/artifacts/save`，请求 `{ run_id, seq, directory }`。宿主根据运行产物事件取得文件名和内容，仅接受现有本地目录和支持的文件类型；系统确认后以新建方式写入，不覆盖文件，返回 `{ saved: boolean }`。其他部署使用下载。
+
 ### POST /api/workflows/{id}/runs
+
+请求体可省略或传 `{}`。仅当 `GET /api/models` 返回 `gateway.supports_run_keys=true` 时，可传 `{ "revision": 3, "gateway": { "base_url": "http://127.0.0.1:8531", "api_key": "<临时密钥>" } }`。工作台连接仅注入官方网关执行器，覆盖工作流内的地址和凭据，模型仍由节点选择。`POST /api/runs/{id}/resume` 同样接受此请求体，版本对应父运行的工作流快照。探活的 `result.catalog` 列出模型 ID 与任务，`result.models` 保留旧字符串数组。
+
+兼容旧图的按节点临时凭据优先于工作台连接：
+
+```json
+{ "revision": 3, "gateway_keys": {
+  "api": { "base_url": "http://127.0.0.1:8531", "api_key": "<临时密钥>" }
+} }
+```
+
+键为当前工作流的网关配置或探活节点 ID，地址必须与该节点显式保存的根地址一致。仅注入对应探活节点或经 `model` 配置连线绑定的官方执行节点，不写入工作流、快照或检查点。独占模式拒绝（403），版本不一致返回 409，地址、密钥或绑定无效返回 400。请勿记录带密钥的请求体。
 
 创建后立即异步执行；响应：
 
@@ -234,7 +287,7 @@ CLI 等价命令：`kemo market list|install <entry_id>|uninstall <package_id> -
   "events_url": "/api/runs/run_.../events", "status": "created" }
 ```
 
-执行前会重新做一次 `resolve()`；未通过时返回 HTTP 400 `graph_invalid`，`details.problems` 为问题列表。
+执行前会重新做一次 `resolve()`；未通过时返回 HTTP 422 `graph_invalid`，`details.problems` 为问题列表。
 
 ### POST /api/workflows/{id}/invoke（程序化调用，Phase 3）
 
@@ -283,8 +336,9 @@ CLI 等价命令：`kemo market list|install <entry_id>|uninstall <package_id> -
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/runs` | 最近 100 个运行：`{ "runs": [ {run_id,workflow_id,state,created_at,updated_at,error} ] }` |
-| GET | `/api/runs/{id}` | `{ run_id, workflow_id, workflow_revision, state, created_at, updated_at, error, snapshot }` |
+| GET | `/api/runs` | 可选查询参数 `workflow_id`，先筛选再取最近 100 个运行：`{ "runs": [ {run_id,workflow_id,state,created_at,updated_at,error} ] }` |
+| GET | `/api/runs/active` | 当前宿主持有的非终态任务（含排队、等待交互），按创建时间倒序，不受历史 100 条限制：`{ "runs": [ {run_id,workflow_id,workflow_revision,state,created_at,updated_at} ], "attention": [ {parent_id,workflow_id,child_id,reason} ] }`。待人工处理的中断记录在 `attention`，不计作活动运行。只读接回时按原 ID 查询状态与事件，不调用 `resume` 或创建新任务。 |
+| GET | `/api/runs/{id}` | `{ run_id, workflow_id, workflow_revision, state, created_at, updated_at, error, snapshot, recovery }` |
 | GET | `/api/runs/{id}/nodes` | `{ "nodes": [ {node_id,execution_id,attempt,state,error,started_at,finished_at} ] }` |
 | GET | `/api/runs/{id}/events?since_seq=N&limit=M` | 事件重放 |
 | POST | `/api/runs/{id}/cancel` | 请求取消，`{ "cancelling": true }`；运行不在活动状态时 409 `run_not_active` |
@@ -297,7 +351,7 @@ CLI 等价命令：`kemo market list|install <entry_id>|uninstall <package_id> -
 { "run_id": "run_...", "events": [ /* Envelope */ ], "last_seq": 22, "has_more": false }
 ```
 
-`since_seq` 默认 0，`limit` 默认 500（1–2000）。轮询建议保留 `last_seq` 增量拉取；终态事件为 `run.finished`（payload 含 `state`：`succeeded`/`failed`/`cancelled`），等待人工决策时为 `run.waiting_interaction`（决策后 `run.resumed`）。重试相关事件：`node.state_changed`（`to:"retrying"`，payload 含 `attempt`/`max_retries`/`delay_ms`/`error`）、`node.retry_scheduled`（`attempt`/`delay_ms`/`error`）、`node.cache_hit`（`cache_key`）；`node.started.attempt` 记录执行尝试序号。
+`since_seq` 默认 0，`limit` 默认 500（1–2000）。轮询建议保留 `last_seq` 增量拉取；终态事件为 `run.finished`（payload 含 `state`：`succeeded`/`failed`/`cancelled`/`interrupted`），等待人工决策时为 `run.waiting_interaction`（决策后 `run.resumed`）。重试相关事件：`node.state_changed`（`to:"retrying"`，payload 含 `attempt`/`max_retries`/`delay_ms`/`error`）、`node.retry_scheduled`（`attempt`/`delay_ms`/`error`）、`node.cache_hit`（`cache_key`）；`node.started.attempt` 记录执行尝试序号。
 
 ### 人工交互（Phase 1）
 
@@ -331,7 +385,14 @@ Studio 会从事件流自动弹出交互面板（`InteractionPanel.tsx`），按
 `approve_reject` / `single_choice` / `text` / `number` / `slider`，其余类型显示降级说明。
 内置 fixture `kemo.builtin.text-tools/approve` 演示完整链路（`tools/e2e/interaction-demo.mjs`）。
 
-### 检查点与恢复（Phase 1）
+### 宿主重启与检查点恢复
+
+宿主持有数据目录独占锁后，在 HTTP 开始服务前修复遗留状态。已收到取消请求的任务收尾为 `cancelled`；已提交终态转换的任务只补缺失的结束事件。其余未完成任务转为 `interrupted`，补写 `run.finished`（`duration_ms` 取已提交事件能确认的时长，不计算离线时间）。启动时仅对[符合条件的检查点](KEMO-SERVER.md)自动创建子运行。
+
+- `GET /api/runs/{id}` 的 `recovery` 为 null 或 `{parent_id,workflow_id,child_id,reason}`。在父运行上查后续 ID；没有子运行时，`reason` 说明为什么需人工确认。沿 `child_id` 查找时验证工作流归属并防止循环。
+- `run.created.payload.restart` 的 `version`、`eligible`、`depth` 分别表示检查点策略版本、初步资格、连续自动恢复次数。接续事件另有 `automatic` 区分自动与手动。
+- 同一条宿主中断恢复记录只能产生一个子运行，重复或并发提交返回 409 `already_resumed`，应重新获取父记录。普通已结束任务的主动重跑不受此限制。恢复请求不会复用原审批。
+- 检查点输出无法解析返回 409 `checkpoint_invalid`；文件缺失或内容摘要不符返回 409 `checkpoint_missing_file`。自动检查失败时保留父记录供核对，不为该任务生成子运行。
 
 每次创建 run 时都会把解析后的工作流快照持久化（`snapshot_json`），终态 run 可据此恢复：
 
@@ -348,6 +409,7 @@ POST /api/runs/{id}/resume
 - 仅 `succeeded` / `failed` / `cancelled` / `interrupted` 的 run 可恢复；`running` / `waiting_interaction` 返回 409 `run_not_finished`；
 - 新 run 的 `run.created` 事件带 `trigger:"resume"`、`parent_run_id`、`resumed_nodes`、`skipped_nodes`；
 - 已完成节点（`node_runs.state=succeeded` 且有 outputs）直接播种、不重跑；被跳过节点保持跳过；`attempt` 计数、控制门激活状态与回环迭代次数从父 run 事件重放恢复；
+- 若要继承的成功节点输出中缺少必需的文件端口，或该端口的文件列表为空，返回 409 `checkpoint_missing_file`。请重新运行工作流以生成所需文件；
 - 父 run 的节点记录会复制到新 run 便于历史展示；审批等运行期交互会重新发起；
 - 无快照（旧数据）返回 422 `snapshot_missing`，快照无法解析返回 422 `snapshot_invalid`；
 - Studio 运行历史面板对终态运行提供「恢复」按钮（`tools/e2e/checkpoint-ui.mjs`）。
@@ -408,7 +470,8 @@ POST /api/runs/{id}/resume
 - `GET /api/assets/{asset_id}`：返回元数据；表内缺失但 CAS 实体存在时按 0 字节合成 `source:"artifact"` 记录，否则 404。
 - `DELETE /api/assets/{asset_id}`：删除未引用资产（元数据 + CAS 实体）；仍被工作流/运行快照/节点输出/事件引用时返回 `409 asset_referenced`。
 - `POST /api/assets/gc?grace_seconds=&dry_run=`：回收未引用且创建时间早于宽限期的资产。`grace_seconds` 默认 86400，`dry_run=true` 只统计。响应 `{ grace_seconds, cutoff, dry_run, scanned, referenced, within_grace, kept, deleted, freed_bytes, deleted_assets }`。
-- `GET /api/assets/{asset_id}/content?mime=&file_name=&download=1`：流式返回原始字节，带 `Cache-Control: public, max-age=31536000, immutable`、`Accept-Ranges: bytes` 与 `filename*=UTF-8''…`；支持 `Range: bytes=start-end` / `bytes=start-` / `bytes=-suffix`（返回 `206` + `Content-Range`，不可满足返回 `416`）；`download=1` 时 `Content-Disposition: attachment`。
+- `GET /api/assets/{asset_id}/content?mime=&file_name=&download=true`：流式返回原始字节；启用网页认证时强制 `Cache-Control: no-store`，免登录本机保留 `Cache-Control: public, max-age=31536000, immutable`。响应带 `Accept-Ranges: bytes` 与 `filename*=UTF-8''…`；支持 `Range: bytes=start-end` / `bytes=start-` / `bytes=-suffix`（返回 `206` + `Content-Range`，不可满足返回 `416`）；`download=true` 时 `Content-Disposition: attachment`。
+  - 下载某次交付时，可同时传入 `run_id` 和 `seq`（对应 `node.artifact` 的运行 ID 和事件序号）。宿主核对资产摘要并使用该事件的文件名与 MIME，不受同内容的其他交付影响。只传一个参数返回 400；事件不存在或与资产不匹配返回 404。不传这两个参数时仍按资产库元数据下载。
 - `AssetRecord`：`{ asset_id, mime_type, file_name?, size_bytes, sha256, source, created_at }`。
 
 运行时语义：
@@ -431,4 +494,4 @@ POST /api/runs/{id}/resume
 
 - 数据目录（`--data-dir`）下：`kemo.db`（SQLite）、`cas/`（内容寻址存储）、`workspaces/<run_id>/`（节点工作区）、`extensions/`（用户扩展）。
 - 静态前端默认取 `<repo_root>/apps/studio/dist`，可用环境变量 `KEMO_STATIC_DIR` 覆盖；`index.html` 存在才托管，否则 API-only。
-- CORS 全放开，便于本地 Studio 调试；生产部署应在外层网关收紧。
+- 工作台使用同源 API，不开放通配 CORS。调试使用 Vite 的同源代理；反向代理须保留浏览器访问的 Host（含非默认端口）。

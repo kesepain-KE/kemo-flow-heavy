@@ -19,19 +19,17 @@ KEMO 家族（截至 2026-12）：
 | --- | --- |
 | `api_adapter` `kemo-gateway`（协议 `kemo-gateway-v2`） | `GET /model/models` 读取网关「当前密钥视角」的模型目录（兼容仅支持 `/v1/models` 的网关）；`POST /model/responses` 发送 KemoRequest 并解析 KemoResponse |
 | `agent_runtime` `kemo-gateway-chat` | 把节点输入文本 + 系统提示词编码为 Kemo Protocol 2.0 请求，抽取 assistant 文本输出 |
+| `agent_runtime` `pi` / `claude-code` / `dsh` / `codex` | 四个本地非交互 CLI，共用一次性回环桥，模型请求走 KEMO 协议 |
+| `module` `gateway_agent`（智能体） | 在同一节点选择运行器、模型和思考程度，授权后由 CLI 执行原生工具，传递文本和可选文件；[安装与边界](KEMO-EXTENSION-GUIDE.md#智能体选择与本地运行器) |
 | `module` `gateway_chat`（agent） | 输入文本 + `api_config` 配置 → 网关对话输出，可在 Palette 直接拖入工作流 |
 | `module` `gateway_probe`（script） | 独立列出网关模型目录并测量延迟，可放进工作流做前置检查 |
 | `executor` `gateway-executor` | 常驻进程执行器，承载上述模块与适配器 |
 
 ### 1.1 工作流中使用
 
-1. 启动 Kemo Gateway（默认 `http://127.0.0.1:7531`，以实际部署为准）。
-2. 在工作流中放置「API 配置」模块（`text-tools/api_config`），填写：
-   - `base_url`：网关根地址，如 `http://127.0.0.1:7531`；
-   - `model`：网关目录中的公开模型 ID（例如 `deepseek-deepseek-v4-flash`），可用探活模块或 `GET /model/models` 查看；
-   - `api_key`：网关注册的客户端密钥（也可用环境变量 / secrets 注入，见 1.3）。
-3. 用 `config` 边把 API 配置连到「Kemo Gateway 对话」模块的 `model` 输入；把上游文本连到 `text_in`；下游接任意文本消费模块。
-4. 运行后在运行控制台可以看到 `调用 KEMO Gateway <model> @ <base_url>` 日志，节点输出为网关返回的 assistant 文本。
+1. 在工作台设置中连接 KEMO 网关并检测模型目录；独占模式下使用宿主配置。旧图的 `api_config` 配置连线仍兼容。
+2. 简单问答选择“对话”；需要智能体直接调用工具时选择“智能体”，再选运行器、模型和思考程度。任务文本接 `text_in`。
+3. 多智能体交接示例：将 Pi 的“执行结果”连到 Claude Code 的“任务输入”，在后者的任务指令中说明如何复核。若 Pi 选“指定文件”并填写 `report.md`，再将“交付文件”连到“参考文件”；若选“自动收集”，则将“交付文件组”连到“参考文件组”，即使只生成一份文档也用这组端口。只连文本传递的是智能体回复，不是文件内容。每个节点单独授权，不共享本机配置与会话。
 
 节点自身配置可覆盖：
 - `model`：覆盖 API 配置里的模型；
@@ -129,7 +127,7 @@ curl -s http://127.0.0.1:7531/model/models -H 'Authorization: Bearer <gateway-ke
 
 宿主以 `KEMO_GATEWAY_ONLY=true`（缺省，安全默认）启动时，本注册包是唯一允许的模型通道，规则由宿主执行而非文档约定：
 
-- **官方包与摘要**：宿主校验 `KEMO_GATEWAY_PACKAGE_SHA256`（构建产物计算值）与包身份，只接受 `kemo.builtin.kemo-gateway`；摘要不匹配时启动失败，市场安装非官方协议包返回 422。
+- **官方包与摘要**：宿主校验 `KEMO_GATEWAY_PACKAGE_SHA256`（构建产物计算值）与包身份，只接受 `kemo.builtin.kemo-gateway`；摘要不匹配时启动失败，本地导入非官方协议包返回 422。
 - **只允许官方适配器**：节点/前端配置 `base_url`、`api_key` 或非官方适配器在保存与运行期均被拒绝（`gateway_origin_override_forbidden`/`gateway_key_in_node_forbidden`/`gateway_policy_violation`）。
 - **目录实时校验**：`/api/models` 实时聚合网关 `/model/models`（TTL 缓存 + 单飞），运行期要求的模型必须存在于目录（后台刷新失败沿用快照，目录不可用/为空则拒绝运行）；响应带 `gateway.mode/source/catalog_metrics/policy`。
 - **宿主注入**：`KEMO_GATEWAY_BASE_URL`/`KEMO_GATEWAY_API_KEY` 只从宿主进程环境读取并注入官方执行器子进程；节点、工作流文档、运行快照、前端均不接触密钥；`/api/models/probe` 不接受 `base_url`/`api_key`，固定走官方适配器。
@@ -189,8 +187,8 @@ kemo-plugin-market 的 `kemo-package.json` 是**面向 Kemo Agent 的能力包**
 
 - **文本 + 单张图片**：实现 conversation 的单轮文本调用（可选 SSE 流式）、单张图片输入（URL / data URL）与注册包内置工具的多轮调用；不支持音频/视频/文件输入、图片输出、Asset 上传（网关其余端点未封装），工具调用模式忽略图片。
 - **检索只封装端点**：`gateway_embedding`/`gateway_rerank` 不内置向量库或 RAG 管线；`documents` 是单个字符串端口（按行拆分候选），不支持结构化文档数组/元数据；查询与文档必须使用同一向量模型与归一化设置（可用 `vector_space_id` 校验），跨模型向量不可混用。网关 rerank 模型对不匹配语言的提示可能返回空结果，查询/文档语言需与模型能力一致。批量 embedding 的输出仍受节点 `max_output_bytes`（4 MiB）限制。
-- **工具集内置且有限**：工具由注册包提供（`kemo_now`/`kemo_math`/`kemo_echo`），不支持在节点配置里自定义任意 JSON Schema 工具或回调工作流；扩展工具需修改注册包（仍不涉及核心框架）。
-- **工具调用不叠加流式**：启用工具时强制非流式多轮请求；若需要边流式边展示工具过程，应在后续用 UI Bridge 或 SSE 事件扩展。
+- **对话节点的工具集内置且有限**：工具由注册包提供（`kemo_now`/`kemo_math`/`kemo_echo`），不支持在节点配置里自定义任意 JSON Schema 工具或回调工作流；扩展工具需修改注册包（仍不涉及核心框架）。
+- **对话节点与智能体不同**：对话节点的内置工具走非流式多轮请求；智能体桥可转发流式文本，等待终态后把声明过的函数交给原生 CLI 执行。
 - **流式只聚合到节点输出**：delta 不逐 token 进入运行事件流或 Studio 实时面板（避免事件表膨胀/刷屏），节点日志只记录增量数与首字延迟；需要逐字展示时应在后续用 UI Bridge 扩展面板消费。
 - **模型发现**：独占模式下宿主实时聚合网关目录（`GET /api/models` 返回网关模型与 `catalog_metrics`），注册包不再静态声明模型；开发模式才回退到注册包声明的 `model`。`api_config` 的模型下拉来自宿主目录或注册声明，节点可用 `model` 覆盖。
 - **错误映射粗粒度**：网关错误统一以节点 `INTERNAL_ERROR` + 可读文案呈现（保留 `code` 文案），没有按网关错误码做细粒度重试策略；网关的 `retryable` 暂未映射到节点重试预算。
@@ -201,8 +199,9 @@ kemo-plugin-market 的 `kemo-package.json` 是**面向 Kemo Agent 的能力包**
 ## 6. 验证
 
 ```bash
-# 宿主运行后（自带 kemo-gateway 注册包）
-node tools/e2e/kemo-gateway-demo.mjs
+# 自动创建隔离宿主和本地模拟网关
+pnpm test:e2e --filter=kemo-gateway-demo
+pnpm test:e2e --filter=gateway-exclusive-demo
 ```
 
 用例内嵌严格校验协议头/认证/幂等键/请求体的 mock 网关，覆盖：注册包可见性、`/api/models/probe`（成功/不可达/错误密钥）、`api_config --config--> gateway_chat` 工作流运行、KemoRequest 四头与 `system_prompt`/`input` 形状、`gateway_probe` 独立模块、401 错误回传与失败事件；以及 SSE 流式链路（节点 `stream:true` → mock 发送 `response.created`/`output_item.added`/`output_text.delta`/`output_text.done`/`response.completed`，断言 delta 聚合为完整文本、请求带 `Accept: text/event-stream` 与 `stream:true`、日志记录增量数/首字延迟）；以及工具调用链路（mock 第一轮返回 `tool_call`，断言第二轮 `input` 里 `tool_call` 与 `tool_result` 的 `call_id` 配对、`tools`/`tool_choice` 形状、内置工具执行结果进入最终文本、循环上限与未知工具错误路径）；以及检索链路（`gateway_embedding` 向量维度/空间 ID/有限数校验，`gateway_rerank` 的 rank 连续、分数降序、文档回传，以及网关侧收到的 `input_type`/`top_n`/文档按行拆分形状）。
