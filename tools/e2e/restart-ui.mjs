@@ -83,19 +83,9 @@ try {
   assert.equal((await c.api('runs/active')).runs.length, 0)
   await page.reload()
   await page.waitForFunction(() => document.querySelector('.connection')?.textContent === '已连接')
-  // 刷新后默认展示最新子运行；通过运行历史显式打开被中断的父运行。
-  await page.click('.history-toggle')
-  await page.waitForFunction(id => [...document.querySelectorAll('.run-history-open')]
-    .some(item => item.querySelector('.run-history-id')?.textContent.startsWith(id.slice(0, 26))), {}, manual)
-  const historyItems = await page.$$('.run-history-item')
-  for (const item of historyItems) {
-    const text = await item.evaluate(el => el.textContent)
-    if (text.includes(manual.slice(0, 26))) {
-      await item.$eval('.run-history-open', el => el.click())
-      break
-    }
-  }
-  await observe(manual, 'interrupted')
+  // 刷新后宿主自动接回被中断的父运行，直接校验恢复提示与当前运行身份。
+  await page.waitForSelector('.recovery-note button')
+  assert.equal(await page.$eval('.header .tab-badge', el => el.title), manual)
   await page.waitForSelector('.recovery-note button')
   assert.match(await page.$eval('.recovery-note', el => el.textContent), /已关闭自动恢复/)
   assert.equal(await page.$('.interaction-overlay'), null)
