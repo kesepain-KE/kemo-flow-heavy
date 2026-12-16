@@ -83,8 +83,16 @@ try {
   assert.equal((await c.api('runs/active')).runs.length, 0)
   await page.reload()
   await page.waitForFunction(() => document.querySelector('.connection')?.textContent === '已连接')
-  // 刷新后宿主自动接回被中断的父运行，直接校验恢复提示与当前运行身份。
-  await page.waitForSelector('.recovery-note button', { timeout: 35000 })
+  // 刷新后可能先展示最新子运行；通过待确认列表显式打开中断父运行。
+  try {
+    await page.waitForSelector(`.recovery-list option[value="${manual}"]`, { timeout: 35000 })
+    await page.select('.recovery-list', manual)
+    await page.waitForSelector('.recovery-note button', { timeout: 35000 })
+  } catch (error) {
+    console.error('页面状态：', await page.evaluate(() => document.body.innerText))
+    console.error('宿主状态：', JSON.stringify(await c.api('runs/active')))
+    throw error
+  }
   assert.equal(await page.$eval('.header .tab-badge', el => el.title), manual)
   assert.match(await page.$eval('.recovery-note', el => el.textContent), /已关闭自动恢复/)
   assert.equal(await page.$('.interaction-overlay'), null)
