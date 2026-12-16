@@ -103,7 +103,9 @@ only = false
 
 ## 7. 发布与安全注意事项
 
-普通推送到 `main`、向 `main` 提交 PR 或手动运行 Distribution 时只构建、验收和上传 Actions 产物。只有推送已有的版本标签（如 `v0.1.0`）才会请求创建 **Release 草稿**，不会自动公开。标签必须匹配根 `package.json`、两个 Cargo 清单和 Tauri 配置的版本。发布前先同步锁文件，确认仓库允许 Actions 创建草稿。
+普通推送到 `main`、向 `main` 提交 PR 或手动运行 Distribution 时只构建、验收和上传 Actions 产物。推送已有的版本标签（如 `v0.1.0`）会重新测试和打包，并在校验通过后请求创建 **Release 草稿**，不会自动公开。标签必须匹配根 `package.json`、两个 Cargo 清单和 Tauri 配置的版本。发布前先同步锁文件，确认仓库允许 Actions 创建草稿。
+
+`v0.1.0` 已按此流程完成云端测试、Windows/Linux 打包、隔离验收和校验和生成，并由维护者检查附件后公开发布。正式下载入口为 [GitHub Releases v0.1.0](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.1.0)。
 
 1. [发行工作流](../.github/workflows/tauri.yml)在 Windows 和 Linux x64 上制作发行物，运行隔离冒烟，再生成 `SHA256SUMS.txt`。每次应得到安装版、便携版、两个服务器包和一个校验文件。
 2. 标签构建还必须等[完整测试工作流](../.github/workflows/ci.yml)成功。只有最后一个草稿任务拥有内容写权限；它核对文件哈希，要求标签已存在，不自动创建或更改标签。
