@@ -1,10 +1,54 @@
 import type { ModuleInfo, PortDefinition, WorkflowDocument, WorkflowEdge, WorkflowNode } from '@kemo/client'
 
+export const timerRef = 'kemo.builtin.text-tools/timer'
+export const counterRef = 'kemo.builtin.text-tools/loop_counter'
+export const joinRef = 'kemo.builtin.text-tools/all_of'
+export type Section = { id: string; name: string }
+
+export function dataUpstream(edges: { source: string; target: string; data?: { kind?: unknown } }[], from: string, to: string) {
+  const seen = new Set<string>()
+  const queue = [from]
+  while (queue.length) {
+    const id = queue.pop()!
+    if (id === to) return true
+    if (seen.has(id)) continue
+    seen.add(id)
+    for (const edge of edges) if (edge.source === id && (!edge.data?.kind || edge.data.kind === 'data')) queue.push(edge.target)
+  }
+  return false
+}
+
 export interface StudioNodeData extends Record<string, unknown> {
   label: string
   module: ModuleInfo
   config: Record<string, unknown>
   state?: string
+  section?: Section
+}
+
+export function deliveryMode(config: Record<string, unknown>) {
+  return config.tools === false ? 'text' : String(config.delivery ?? (config.output_file ? 'named' : 'text'))
+}
+
+export function deliveryWarning(data: StudioNodeData, port?: string | null): string | undefined {
+  if (data.module.ref !== 'kemo.builtin.kemo-gateway/gateway_agent' ||
+      !data.module.outputs?.some(output => output.id === 'files')) return
+  const mode = deliveryMode(data.config)
+  if (port === 'file' && mode !== 'named') return '交付文件需选择「指定文件」'
+  if (port === 'files' && mode !== 'auto') return '交付文件组需选择「自动收集」'
+}
+
+export function deliveryConflicts(nodes: { id: string; data: StudioNodeData }[],
+  edges: { id: string; source: string; sourceHandle?: string | null }[]) {
+  const byId = new Map(nodes.map(node => [node.id, node.data]))
+  const conflicts = new Map<string, string>()
+  for (const edge of edges) {
+    const data = byId.get(edge.source)
+    if (!data) continue
+    const warning = deliveryWarning(data, edge.sourceHandle)
+    if (warning) conflicts.set(edge.id, data.label + '：' + warning + '，或移除此连线')
+  }
+  return conflicts
 }
 
 export function portColor(port: PortDefinition): string {
@@ -22,7 +66,7 @@ export function portColor(port: PortDefinition): string {
     case 'image':
     case 'video':
     case 'audio':
-      return '#e8590c'
+      return '#0899b9'
     default:
       return '#52525b'
   }
@@ -33,14 +77,14 @@ export function moduleKindLabel(module: ModuleInfo): string {
   return type === 'input' ? 'INPUT' : type === 'output' ? 'OUTPUT' : type.toUpperCase()
 }
 
-export function moduleGlyph(module: ModuleInfo): string {
-  const type = module.module_type
-  if (type === 'input') return 'IN'
-  if (type === 'output') return 'OUT'
-  if (type === 'agent') return 'AG'
-  if (type === 'script') return 'JS'
-  if (type === 'decision') return '?'
-  return type.slice(0, 2).toUpperCase()
+export function agentOptions(module: ModuleInfo) {
+  const choices = module.implementation?.runtime_choices
+  if (!choices || typeof choices !== 'object') return
+  const fallback = module.implementation?.runtime
+  const entries = Object.entries(choices)
+  const first = entries.find(([, ref]) => ref === fallback)?.[0]
+  if (!first) return
+  return { first, names: [first, ...entries.map(([name]) => name).filter(name => name !== first)] }
 }
 
 export function defaultConfig(module: ModuleInfo): Record<string, unknown> {
@@ -53,6 +97,8 @@ export function defaultConfig(module: ModuleInfo): Record<string, unknown> {
       }
     }
   }
+  const options = agentOptions(module)
+  if (options) config.agent = options.first
   return config
 }
 
@@ -81,6 +127,12 @@ export function makeNode(module: ModuleInfo, position: { x: number; y: number })
 }
 
 export function docToNodes(document: WorkflowDocument, modules: Map<string, ModuleInfo>) {
+  const sections = new Map<string, Section>()
+  const groups = document.metadata?.studio_groups
+  if (Array.isArray(groups)) for (const group of groups) {
+    if (typeof group?.id !== 'string' || typeof group.name !== 'string' || !Array.isArray(group.nodes)) continue
+    for (const id of group.nodes) sections.set(id, { id: group.id, name: group.name })
+  }
   return document.nodes.map((node) => {
     const module = node.module ? modules.get(node.module) : undefined
     if (!module) {
@@ -94,17 +146,20 @@ export function docToNodes(document: WorkflowDocument, modules: Map<string, Modu
         label: node.label ?? module.display.name,
         module,
         config: node.config ?? {},
+        section: sections.get(node.id),
       } satisfies StudioNodeData,
     }
   })
 }
 
 export function docToEdges(document: WorkflowDocument) {
+  const counters = new Set(document.nodes.filter(node => node.module === counterRef).map(node => node.id))
   return document.edges.map((edge) => ({
     id: edge.id,
     source: edge.source_node,
     target: edge.target_node,
-    sourceHandle: edge.source_port ?? null,
+    sourceHandle: counters.has(edge.source_node) && edge.source_port === 'route' && edge.label
+      ? 'route:' + edge.label : edge.source_port ?? null,
     targetHandle: edge.target_port,
     type: 'kemoEdge',
     data: {
@@ -125,11 +180,22 @@ export function nodesToDoc(
     target: string
     sourceHandle?: string | null
     targetHandle?: string | null
-    data?: { kind?: string; label?: string; loop?: number }
+    data?: { kind?: string; label?: string; loop?: number; port?: string }
   }>,
 ): WorkflowDocument {
+  const groups = new Map<string, Section & { nodes: string[] }>()
+  for (const node of nodes) {
+    const section = node.data.section
+    if (!section) continue
+    if (!groups.has(section.id)) groups.set(section.id, { ...section, nodes: [] })
+    groups.get(section.id)!.nodes.push(node.id)
+  }
+  const metadata = { ...base.metadata }
+  if (groups.size) metadata.studio_groups = [...groups.values()]
+  else delete metadata.studio_groups
   return {
     ...base,
+    ...(base.metadata || groups.size ? { metadata } : {}),
     nodes: nodes.map((node) => ({
       id: node.id,
       type: 'module' as const,
@@ -145,7 +211,7 @@ export function nodesToDoc(
       return {
         id: edge.id,
         source_node: edge.source,
-        source_port: edge.sourceHandle ?? undefined,
+        source_port: kind === 'control' && edge.data?.port === 'route' ? 'route' : edge.sourceHandle ?? undefined,
         target_node: edge.target,
         target_port: edge.targetHandle ?? '',
         kind,

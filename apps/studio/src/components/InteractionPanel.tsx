@@ -62,7 +62,7 @@ export function InteractionPanel({ schema, busy, onSubmit, onCancel }: Interacti
           <span className="panel-title">人工交互 · waiting_interaction</span>
           {schema.allow_cancel !== false ? (
             <button className="btn" onClick={onCancel} disabled={busy}>
-              取消运行
+              停止运行
             </button>
           ) : null}
         </div>

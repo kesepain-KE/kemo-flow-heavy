@@ -7,7 +7,7 @@
     "frontendDist": "../../apps/studio/dist"
   },
   "app": {
-    "withGlobalTauri": false,
+    "withGlobalTauri": true,
     "windows": [
       {
         "label": "main",
@@ -41,12 +41,7 @@
     ],
     "shortDescription": "KEMO-FLOW-HEAVY — 注册包驱动的工作流框架",
     "longDescription": "KEMO-FLOW-HEAVY 桌面版内嵌 Rust 核心运行时（注册中心 / 调度引擎 / HTTP API / SQLite 持久化）与 Studio 工作台：启动时在 127.0.0.1:17890 拉起宿主并等待健康检查，再打开原生窗口加载同一份 Web 构建产物，浏览器版与桌面版共用同一套相对路径 API。",
-    "resources": {
-      "../../apps/studio/dist": "apps/studio/dist",
-      "../../extensions": "extensions",
-      "../../market": "market",
-      "../../schemas": "schemas"
-    },
+    "resources": {},
     "windows": {
       "nsis": {
         "installMode": "currentUser",

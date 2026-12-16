@@ -1,0 +1,39 @@
+.explorer { user-select: none; }
+.explorer .file-list { outline: none; padding-inline: 9px; display: flex; flex-direction: column; gap: 5px; }
+.explorer .file-list > div { flex: none; min-width: 0; }
+.explorer .file-entry[data-workflow-id] { border: 1px solid var(--line); background: var(--paper); }
+.explorer .file-entry[data-workflow-id]:hover:not(.chosen):not([aria-current=true]) { background: var(--hover); }
+.explorer .file-entry { gap: 5px; min-height: 30px; padding-right: 9px; border-radius: 7px; }
+.explorer .file-entry > span { margin-left: 3px; }
+.explorer .file-entry[aria-current=true] { background: var(--hover); }
+.explorer .file-entry.chosen, .explorer .file-list:not(:has(.chosen)) .file-entry[aria-current=true] {
+  background: var(--selected); color: var(--info); border-color: #ceddfd;
+}
+.explorer .file-entry.cut { opacity: .48; }
+.explorer .drop-target { background: var(--accent-soft); outline: 1px dashed var(--muted); outline-offset: -2px; }
+.explorer .file-entry em { display: block; font-size: 0.846rem; font-style: normal; color: var(--muted); text-overflow: ellipsis; overflow: hidden; }
+.explorer .scope, .inline-name { display: flex; align-items: center; gap: 6px; padding: 3px 12px; min-height: 31px; }
+.explorer .scope { color: var(--muted); justify-content: space-between; font-size: 0.923rem; padding-bottom: 10px; }
+.explorer .scope span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.inline-name input, .resource-dialog select {
+  flex: 1; min-width: 0; padding: 4px 6px; border-radius: 4px; border: 1px solid var(--line-strong);
+  font-size: 0.923rem; background: var(--paper);
+}
+.inline-name input:focus { outline: 1px solid var(--accent); outline-offset: 0; }
+.explorer .empty-bin {
+  display: inline-flex; align-items: center; gap: 4px; color: var(--err); font-size: .92rem;
+  border-radius: 5px; padding: 4px 6px;
+}
+.explorer .empty-bin:hover:enabled { background: var(--hover); }
+.explorer .empty-bin:disabled { color: var(--muted); }
+.explorer .bin-toggle:hover { background: var(--hover); color: var(--ink); }
+.explorer .bin-toggle .count { margin-left: auto; }
+.resource-dialog { width: min(390px, 92vw); max-height: 88vh; padding: 0; user-select: text; }
+.resource-dialog section { padding: 16px; line-height: 1.6; overflow-wrap: anywhere; }
+.resource-dialog p { color: var(--muted); margin: 6px 0; font-size: 0.923rem; }
+.resource-dialog select { width: 100%; margin-top: 8px; padding: 8px; }
+.resource-dialog dl { display: grid; grid-template-columns: 48px 1fr; gap: 6px; font-size: 0.923rem; margin-bottom: 0; }
+.resource-dialog dt { color: var(--muted); }
+.resource-dialog dd { margin: 0; }
+.resource-dialog ul { margin: 12px 0; font-size: 0.923rem; max-height: 32vh; overflow: auto; background: var(--soft); padding: 10px 12px; list-style: none; border-radius: 5px; }
+.resource-dialog footer { display: flex; justify-content: flex-end; padding: 10px 16px; border-top: 1px solid var(--line); gap: 8px; }

@@ -2,7 +2,7 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import '@xyflow/react/dist/style.css'
 import './styles.css'
-import App from './App'
+import { Access } from './components/Access'
 
 const container = document.getElementById('root')
 if (!container) {
@@ -11,6 +11,6 @@ if (!container) {
 
 createRoot(container).render(
   <StrictMode>
-    <App />
+    <Access />
   </StrictMode>,
 )
