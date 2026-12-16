@@ -1,6 +1,7 @@
 // Phase 3 Agent 节点内交互端到端验证：Agent 运行器在节点执行中调用 interact()，
 // 运行挂起等待人工决策，决策后继续执行并产出下游报告（全程由注册包实现，核心零修改）。
-const BASE = 'http://127.0.0.1:8790/api'
+import { base as hostBase } from './support/base.mjs'
+const BASE = hostBase + '/api'
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function api(path, options = {}) {

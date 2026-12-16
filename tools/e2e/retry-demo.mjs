@@ -1,8 +1,8 @@
 // KEMO-FLOW-HEAVY Phase 2 故障恢复演示：
 // 注册包内 flaky 模块注入可重试失败，内核按 limits.max_retries 指数退避重试；
 // 重试预算耗尽时 run 失败且错误携带执行器原因。
-// 运行前提：宿主 serve 已在 http://127.0.0.1:8790 启动（text-tools 0.3.0）。
-const BASE = 'http://127.0.0.1:8790/api'
+import { base as hostBase } from './support/base.mjs'
+const BASE = hostBase + '/api'
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function api(method, path, body) {

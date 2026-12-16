@@ -1,9 +1,8 @@
 // KEMO-FLOW-HEAVY Phase 1 条件路由演示：
 // 创建独立夹具工作流 → 路由 left/right/未知值各跑一次 → 校验跳过集合与产物 → 删除夹具。
-// 运行前提：宿主 serve 已在 http://127.0.0.1:8790 启动（自带 text-tools 注册包）。
 import process from 'node:process'
 
-const BASE = process.env.KEMO_E2E_BASE ?? 'http://127.0.0.1:8790'
+import { base as BASE } from './support/base.mjs'
 
 const api = async (method, path, body) => {
   const response = await fetch(`${BASE}/api${path}`, {

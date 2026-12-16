@@ -1,10 +1,9 @@
 // KEMO-FLOW-HEAVY Phase 1 有界回环演示：
 // 创建独立夹具工作流 → 触发超过 max_iterations 的回环（预期失败且事件完整）→
 // 路由键不匹配时正常结束 → 删除夹具。
-// 运行前提：宿主 serve 已在 http://127.0.0.1:8790 启动（自带 text-tools 注册包）。
 import process from 'node:process'
 
-const BASE = process.env.KEMO_E2E_BASE ?? 'http://127.0.0.1:8790'
+import { base as BASE } from './support/base.mjs'
 
 const api = async (method, path, body) => {
   const response = await fetch(`${BASE}/api${path}`, {
@@ -50,6 +49,9 @@ async function runAndCollect(id) {
     const detail = await api('GET', `/runs/${runId}`)
     if (['succeeded', 'failed', 'cancelled', 'interrupted'].includes(detail.state)) {
       const events = (await api('GET', `/runs/${runId}/events`)).events
+      // 状态改变、run.finished 和最终错误入库是三个观察点；不能在第一个终态响应上提前断言。
+      if (!events.some(event => event.type === 'run.finished')) continue
+      if (detail.state === 'failed' && !detail.error) continue
       return { runId, detail, events }
     }
   }
@@ -110,10 +112,8 @@ try {
   check('超过预算时运行失败', overBudget.detail.state === 'failed', overBudget.detail.state)
   check(
     '错误码为 LOOP_BUDGET_EXCEEDED',
-    overBudget.detail.error?.code === 'LOOP_BUDGET_EXCEEDED' ||
-      events.some(
-        (event) => event.type === 'node.failed' && event.payload?.error?.code === 'LOOP_BUDGET_EXCEEDED',
-      ),
+    overBudget.detail.error?.code === 'LOOP_BUDGET_EXCEEDED' &&
+      events.some(event => event.type === 'run.finished' && event.payload?.error?.code === 'LOOP_BUDGET_EXCEEDED'),
     JSON.stringify(overBudget.detail.error ?? {}),
   )
   check('记录 2 次回环迭代', iterations.length === 2, JSON.stringify(iterations.map((event) => event.payload)))

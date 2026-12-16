@@ -2,7 +2,8 @@
 // 1) POST /api/workflows/{id}/invoke 同步等待运行结束后返回终态与节点输出；
 // 2) 交互型工作流挂起时提前返回 waiting_interaction + interaction，可直接提交决策完成调用；
 // 3) 不存在的工作流返回 404。
-const BASE = 'http://127.0.0.1:8790/api'
+import { base as hostBase } from './support/base.mjs'
+const BASE = hostBase + '/api'
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function api(path, options = {}) {

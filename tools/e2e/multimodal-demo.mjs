@@ -2,7 +2,8 @@
 // 上传字节 → 资产库 → 建工作流 资产输入 → 资产信息 → 运行 → 产物事件 → 内容可回读且字节一致。
 import crypto from 'node:crypto'
 
-const BASE = 'http://127.0.0.1:8790/api'
+import { base as hostBase } from './support/base.mjs'
+const BASE = hostBase + '/api'
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function api(path, options = {}) {

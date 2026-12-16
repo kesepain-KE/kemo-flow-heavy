@@ -1,12 +1,8 @@
-// KEMO-FLOW-HEAVY Phase 2 扩展市场演示：
-// 市场列表 → 安装 hello-kemo 注册包 → 扩展出现（user 来源）→
-// 用包内 greet 模块建工作流并运行 → 重复安装被拒 → 卸载 → 模块消失、
-// 已存在工作流校验失败 → 内置包不可卸载 → 清理夹具。
-// 运行前提：宿主 serve 已在 http://127.0.0.1:8790 启动。
+// 本地组件包导入、执行、依赖失效和可恢复卸载。
+import fs from 'node:fs'
 import process from 'node:process'
 
-const BASE = process.env.KEMO_E2E_BASE ?? 'http://127.0.0.1:8790'
-const ENTRY = 'hello-kemo'
+import { base as BASE } from './support/base.mjs'
 const PACKAGE = 'kemo.demo.hello-kemo'
 const GREET_REF = 'kemo.demo.hello-kemo/greet'
 
@@ -54,20 +50,27 @@ async function waitRun(runId) {
 
 let workflowId = null
 try {
-  // 1. 市场列表初始状态
-  let market = await api('GET', '/market')
-  let entry = market.entries.find((item) => item.id === ENTRY || item.package_id === PACKAGE)
-  check('市场目录包含 hello-kemo', Boolean(entry), market.catalog_path)
-  if (entry?.installed) {
-    // 上一次中断的演示遗留：先恢复到未安装状态。
-    await api('POST', '/market/uninstall', { package_id: PACKAGE })
-    market = await api('GET', '/market')
-    entry = market.entries.find((item) => item.id === ENTRY || item.package_id === PACKAGE)
+  const files = ['kemo.manifest.json', 'runner.js', 'modules/greet.js'].map(path => ({
+    path, base64: fs.readFileSync(new URL('./fixtures/hello-kemo/' + path, import.meta.url)).toString('base64'),
+  }))
+  const upload = { packages: [{ files }] }
+  const plan = await api('POST', '/packages/plan', upload)
+  check('预览显示包名、真实声明权限与摘要', plan.install[0].package_id === PACKAGE &&
+    plan.install[0].permissions.includes('process.spawn') && /^[a-f0-9]{64}$/.test(plan.install[0].sha256))
+  const absent = async () => !(await api('GET', '/extensions')).extensions.packages.some(item => item.id === PACKAGE)
+  check('预览未安装', await absent())
+  for (const path of ['../outside', 'D:/outside', 'runner.js:secret', 'RUNNER.js', '.env']) {
+    const resp = await request('POST', '/packages/plan', { packages: [{ files: [...files, { path, base64: '' }] }] })
+    check('拒绝非法路径或重名：' + path, resp.status === 422)
   }
-  check('初始未安装', entry != null && entry.installed === false, String(entry?.installed))
-
-  // 2. 安装
-  const installed = await api('POST', '/market/install', { entry_id: ENTRY })
+  check('不接受宿主路径', (await request('POST', '/packages/plan', { path: '.', packages: [] })).status === 422)
+  check('单包也必须确认', (await request('POST', '/packages/install', upload)).status === 409)
+  const confirmed = { ...upload, confirmation: plan.install }
+  const changed = structuredClone(confirmed)
+  changed.packages[0].files[1].base64 = Buffer.from('changed').toString('base64')
+  check('清单不变、脚本变更需要重新确认', (await request('POST', '/packages/install', changed)).status === 409)
+  check('失败不发布', await absent())
+  const installed = await api('POST', '/packages/install', confirmed)
   check('安装返回成功', installed.installed === true && installed.package_id === PACKAGE, installed.package_id)
   const packages = installed.extensions?.packages ?? []
   const packageInfo = packages.find((item) => item.id === PACKAGE)
@@ -77,21 +80,21 @@ try {
   check('注册模块 greet 可用', modules.some((module) => module.ref === GREET_REF), GREET_REF)
 
   // 3. 重复安装被拒绝
-  const duplicate = await request('POST', '/market/install', { entry_id: ENTRY })
+  const duplicate = await request('POST', '/packages/install', confirmed)
   check('重复安装被拒绝', duplicate.status === 409, `${duplicate.status} ${duplicate.text.slice(0, 120)}`)
 
   // 4. 用包内模块建工作流并运行
   const created = await api('POST', '/workflows', {
-    name: 'Phase2 扩展市场演示',
-    description: 'market demo',
+    name: '本地包导入演示',
+    description: 'local package demo',
   })
   workflowId = created.workflow.id
   console.log(`workflow: ${workflowId}`)
   const document = {
     schema_version: 1,
     id: workflowId,
-    name: 'Phase2 扩展市场演示',
-    description: 'market demo',
+    name: '本地包导入演示',
+    description: 'local package demo',
     revision: created.workflow.revision,
     nodes: [
       {
@@ -105,7 +108,7 @@ try {
       {
         id: 'greet',
         type: 'module',
-        label: '问候（市场包）',
+        label: '问候（本地包）',
         position: { x: 260, y: 0 },
         config: {},
         module: GREET_REF,
@@ -115,7 +118,7 @@ try {
         type: 'module',
         label: '报告',
         position: { x: 520, y: 0 },
-        config: { title: '市场问候' },
+        config: { title: '本地问候' },
         module: 'kemo.builtin.text-tools/report',
       },
     ],
@@ -150,7 +153,7 @@ try {
   }
 
   // 5. 卸载后模块消失、既有工作流校验失败
-  const uninstalled = await api('POST', '/market/uninstall', { package_id: PACKAGE })
+  const uninstalled = await api('POST', '/packages/uninstall', { package_id: PACKAGE })
   check('卸载返回成功', uninstalled.uninstalled === true, uninstalled.removed_path)
   const after = await api('GET', '/extensions')
   const stillThere = (after.extensions.modules ?? []).some((module) => module.ref === GREET_REF)
@@ -164,17 +167,15 @@ try {
   )
 
   // 6. 内置包不可卸载
-  const builtin = await request('POST', '/market/uninstall', { package_id: 'kemo.builtin.text-tools' })
+  const builtin = await request('POST', '/packages/uninstall', { package_id: 'kemo.builtin.text-tools' })
   check(
     '内置包不可卸载',
     builtin.status >= 400 && builtin.status < 500,
     `${builtin.status} ${builtin.text.slice(0, 120)}`,
   )
 
-  // 7. 市场列表反映卸载状态
-  const marketAfter = await api('GET', '/market')
-  const entryAfter = marketAfter.entries.find((item) => item.package_id === PACKAGE)
-  check('市场状态回到未安装', entryAfter?.installed === false, String(entryAfter?.installed))
+  check('卸载后快照不再包含用户包', await absent())
+  check('卸载保留可恢复目录', fs.existsSync(uninstalled.recovery_path))
 } catch (error) {
   failed += 1
   console.log(`  FAIL 未捕获异常：${error.message}`)
@@ -187,5 +188,5 @@ try {
     }
   }
 }
-console.log(`\n${failed === 0 ? 'PASS' : 'FAIL'} market-demo（失败 ${failed} 项）`)
+console.log(`\n${failed === 0 ? 'PASS' : 'FAIL'} packages-demo（失败 ${failed} 项）`)
 process.exit(failed === 0 ? 0 : 1)

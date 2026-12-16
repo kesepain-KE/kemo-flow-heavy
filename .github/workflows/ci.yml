@@ -1,0 +1,147 @@
+name: KEMO-FLOW-HEAVY Tests
+
+on:
+  push:
+    branches: [main]
+  workflow_call:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      crash_probe:
+        description: "额外运行关闭自动恢复的强制中断回归（自动接续已纳入常规套件）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kemo-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  service:
+    name: Linux / systemd restart
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p kemo-cli
+      - name: Verify service, kill isolated host and check automatic restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo useradd --system --user-group --home-dir /var/lib/kemo-flow --shell /usr/sbin/nologin kemo-flow
+          sudo install -Dm755 target/debug/kemo /opt/kemo-flow/bin/kemo
+          sudo cp -r extensions schemas /opt/kemo-flow/
+          sudo install -d /etc/kemo-flow
+          printf '[gateway]\nonly = false\n' | sudo tee /etc/kemo-flow/kemo.toml >/dev/null
+          sudo install -m600 /dev/null /etc/kemo-flow/host.env
+          sudo install -m644 deploy/kemo-flow.service /etc/systemd/system/
+          sudo systemd-analyze verify /etc/systemd/system/kemo-flow.service
+          sudo systemctl daemon-reload
+          sudo systemctl start kemo-flow
+          wait_host() {
+            for i in {1..40}; do
+              if curl -fsS --max-time 2 http://127.0.0.1:8790/api/health | grep -q KEMO-FLOW-HEAVY; then return 0; fi
+              sleep 1
+            done
+            sudo journalctl -u kemo-flow --no-pager
+            return 1
+          }
+          wait_host
+          before=$(systemctl show -p MainPID --value kemo-flow)
+          sudo systemctl kill --signal=SIGKILL --kill-whom=main kemo-flow
+          sleep 1
+          wait_host
+          after=$(systemctl show -p MainPID --value kemo-flow)
+          test "$before" != "$after"
+          test "$after" -gt 0
+          sudo systemctl stop kemo-flow
+
+  check:
+    name: Rust and Studio
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reject tracked private configuration
+        shell: pwsh
+        run: |
+          if (git ls-files -- config/kemo.toml) { throw "禁止提交本机私有配置" }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: pnpm/action-setup@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+
+  suites:
+    name: Windows / ${{ matrix.profile }}
+    runs-on: windows-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [e2e, agent]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: pnpm/action-setup@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target/test-host"
+      - run: pnpm install --frozen-lockfile
+      - name: Install locked CLI runtimes
+        if: matrix.profile == 'agent'
+        run: pnpm agents:install
+      - name: Prepare DOCX converter
+        if: matrix.profile == 'agent'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command pandoc -ErrorAction SilentlyContinue)) {
+            choco install pandoc --yes --no-progress
+            if ($LASTEXITCODE) { throw "Pandoc 安装失败" }
+            $dir = Join-Path $env:ProgramFiles 'Pandoc'
+            $env:PATH = "$dir;$env:PATH"
+            $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          pandoc --version
+      - name: Run isolated suites
+        run: pnpm test:${{ matrix.profile }}
+      - name: Replay abrupt shutdown during approval
+        if: matrix.profile == 'e2e' && inputs.crash_probe
+        run: pnpm test:crash
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kemo-tests-${{ matrix.profile }}
+          path: |
+            tools/e2e/out/*-summary.json
+            tools/e2e/out/run-all/*.log
+            tools/e2e/out/*.png
+          retention-days: 7
+          if-no-files-found: warn

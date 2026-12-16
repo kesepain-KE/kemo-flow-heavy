@@ -1,103 +1,136 @@
-// 顺序执行全部 E2E 套件；每个套件独立进程与日志，最后输出机器可读汇总。
-// 前提：最新宿主运行在 KEMO_E2E_BASE（默认 http://127.0.0.1:8790），Studio 已构建。
-import { spawn } from 'node:child_process'
+// 每个套件使用全新的数据库、工作区和进程。真实网关只能由 live 入口显式启用。
+import { spawn, execFileSync, execSync } from 'node:child_process'
+import { once } from 'node:events'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
-import process from 'node:process'
-import { fileURLToPath } from 'node:url'
+import { plan } from './support/plan.mjs'
+import { root, target, exe, testEnv, startHost, stopTree } from './support/host.mjs'
 
-const here = path.dirname(fileURLToPath(import.meta.url))
-const repoRoot = path.resolve(here, '../..')
-const outDir = path.join(here, 'out')
-const logDir = path.join(outDir, 'run-all')
-fs.mkdirSync(logDir, { recursive: true })
-
-const filter = process.argv.find((arg) => arg.startsWith('--filter='))?.slice('--filter='.length) ?? ''
-// 部分套件需要特殊宿主（如 gateway-exclusive-demo 需要独占模式宿主），可用
-// KEMO_E2E_SKIP="a.mjs,b.mjs" 跳过；默认宿主为开发模式。
-const skipList = (process.env.KEMO_E2E_SKIP ?? '')
-  .split(',')
-  .map((item) => item.trim())
-  .filter(Boolean)
-const allSuites = fs
-  .readdirSync(here)
-  .filter((name) => name.endsWith('.mjs') && name !== 'run-all.mjs')
-  .filter((name) => name.includes(filter))
-  .sort()
-for (const name of skipList) {
-  if (!allSuites.includes(name)) console.warn(`[skip] 未知套件（可能已删除或拼写错误）：${name}`)
-}
-const skipped = allSuites.filter((name) => skipList.includes(name))
-const suites = allSuites.filter((name) => !skipList.includes(name))
-if (suites.length === 0) {
-  console.error(`没有匹配的 E2E 套件：${filter || '(全部)'}`)
-  process.exit(2)
-}
-if (skipped.length > 0) {
-  console.log(`[skip] 跳过需特殊宿主的套件（不计入通过）：${skipped.join(', ')}`)
-}
-
-const startedAt = Date.now()
+const here = import.meta.dirname
+const args = process.argv.slice(2)
+if (args[0]?.startsWith('--filter=')) args.unshift('e2e')
+const { profile, filter, jobs, skipped } = plan(args, process.env)
+const live = profile === 'live'
+const out = path.join(here, 'out')
+const logs = path.join(out, 'run-all')
+fs.mkdirSync(logs, { recursive: true })
+const summaryPath = path.join(out, profile === 'crash' ? 'crash-summary.json' : 'run-all-summary.json')
+const started = Date.now()
 const results = []
-for (const [index, suite] of suites.entries()) {
-  const started = Date.now()
-  const logPath = path.join(logDir, `${suite.replace(/\.mjs$/, '')}.log`)
-  console.log(`[${index + 1}/${suites.length}] START ${suite}`)
-  const child = spawn(process.execPath, [path.join(here, suite)], {
-    cwd: repoRoot,
-    env: { ...process.env, KEMO_E2E_BASE: process.env.KEMO_E2E_BASE ?? 'http://127.0.0.1:8790' },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  let output = ''
-  let timeout = null
-  // 必须等待每个子进程 close；只注册事件处理器会立即继续循环并写出空汇总。
-  const result = await new Promise((resolve) => {
-    let settled = false
-    const finish = (code, signal, timedOut = false, error = null) => {
-      if (settled) return
-      settled = true
-      if (timeout) clearTimeout(timeout)
-      if (error) output += `\n${error.stack ?? error.message}\n`
-      fs.writeFileSync(logPath, output)
-      resolve({
-        suite,
-        ok: code === 0 && !timedOut && !error,
-        exit_code: code,
-        signal,
-        timed_out: timedOut,
-        duration_ms: Date.now() - started,
-        log: path.relative(repoRoot, logPath).replaceAll('\\', '/'),
-      })
-    }
-    child.stdout.on('data', (chunk) => { output += chunk })
-    child.stderr.on('data', (chunk) => { output += chunk })
-    child.on('error', (error) => finish(-1, null, false, error))
-    child.on('close', (code, signal) => finish(code, signal))
-    timeout = setTimeout(() => {
-      output += '\nE2E suite timeout (180s)\n'
-      // 套件可能派生二级宿主/浏览器进程；超时时清理整棵进程树。
-      if (process.platform === 'win32') {
-        spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
-      } else {
-        child.kill('SIGKILL')
-      }
-      finish(-1, null, true)
-    }, 180_000)
-  })
-  results.push(result)
-  console.log(`[${index + 1}/${suites.length}] ${result.ok ? 'PASS' : 'FAIL'} ${suite} (${result.duration_ms} ms)`)
+let interrupted = false
+let current
+const interrupt = () => {
+  interrupted = true
+  if (current) void stopTree(current)
+}
+process.once('SIGINT', interrupt)
+process.once('SIGTERM', interrupt)
+
+function prepare() {
+  if (jobs.some(job => job.mode !== 'offline')) {
+    execFileSync('cargo', ['build', '--locked', '-p', 'kemo-cli'], {
+      cwd: root, stdio: 'inherit', env: { ...process.env, CARGO_TARGET_DIR: target,
+        CARGO_PROFILE_DEV_DEBUG: process.env.CARGO_PROFILE_DEV_DEBUG || '0' },
+    })
+  }
+  if (jobs.some(job => job.browser)) {
+    const pnpm = process.env.npm_execpath
+    const command = ['--filter', '@kemo/studio', 'build']
+    if (pnpm && /pnpm\.[cm]?js$/.test(pnpm)) execFileSync(process.execPath, [pnpm, ...command], { cwd: root, stdio: 'inherit' })
+    else execSync('pnpm --filter @kemo/studio build', { cwd: root, stdio: 'inherit' })
+  }
 }
 
-const summary = {
-  ok: results.length === suites.length && results.every((result) => result.ok),
-  total: results.length,
-  passed: results.filter((result) => result.ok).length,
-  failed: results.filter((result) => !result.ok).length,
-  skipped,
-  duration_ms: Date.now() - startedAt,
-  results,
+async function run({ name, mode }) {
+  const start = Date.now()
+  const log = path.join(logs, (profile === 'crash' ? 'crash-' : '') + name.replace(/\.mjs$/, '.log'))
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'kemo-test-'))
+  const env = { ...testEnv(), KEMO_TEST_SANDBOX: sandbox, UI_TEMP: out }
+  if (profile === 'crash') env.KEMO_TEST_CRASH = '1'
+  const hosts = []
+  const launch = async (dir, options) => {
+    const host = await startHost(path.join(sandbox, dir), options)
+    hosts.push(host)
+    return host.base
+  }
+  let mock, timer, output = '', timedOut = false, code = null, signal = null
+  try {
+    const assigned = { selfHosted: mode === 'self' }
+    if (mode === 'enforced') {
+      let gateway
+      if (live) {
+        gateway = { origin: process.env.KEMO_GATEWAY_BASE_URL, key: process.env.KEMO_GATEWAY_API_KEY,
+          digest: process.env.KEMO_GATEWAY_PACKAGE_SHA256 }
+        env.KEMO_E2E_GATEWAY_MODEL = process.env.KEMO_E2E_GATEWAY_MODEL
+      } else {
+        const fixture = await import('./support/gateway.mjs')
+        mock = fixture.mock
+        const digest = execFileSync(exe, ['gateway', 'digest'], { cwd: root, env: testEnv(), encoding: 'utf8' }).trim()
+        gateway = { origin: fixture.gatewayBase, key: fixture.GATEWAY_KEY, digest }
+        env.KEMO_E2E_GATEWAY_MODEL = fixture.GATEWAY_MODEL
+      }
+      if (!/^[a-f0-9]{64}$/.test(gateway.digest)) throw new Error('官方包摘要无效')
+      assigned.base = await launch('data', { gateway })
+    } else if (mode === 'host') {
+      assigned.base = await launch('data', { runtime: name === 'resident-demo.mjs' ? 'resident_idle_seconds = 5\n' : '' })
+      if (name === 'scheduling-demo.mjs') assigned.secondary = await launch('queue', { runtime: 'max_concurrent_runs = 1\n' })
+    }
+    fs.writeFileSync(path.join(sandbox, 'hosts.json'), JSON.stringify(assigned))
+    if (interrupted) throw new Error('已中断')
+    const child = current = spawn(process.execPath, [path.join(here, name)], {
+      cwd: root, env, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    for (const stream of [child.stdout, child.stderr]) stream.setEncoding('utf8').on('data', chunk => { output += chunk })
+    timer = setTimeout(() => {
+      timedOut = true
+      output += '\n套件超时，终止测试进程树\n'
+      void stopTree(child)
+    }, name === 'agents-ui.mjs' ? 360000 : 180000)
+    ;[code, signal] = await once(child, 'close')
+  } catch (err) {
+    output += '\n' + err.stack
+  } finally {
+    clearTimeout(timer)
+    current = undefined
+    for (const host of hosts) {
+      if (host.child.exitCode !== null || host.child.signalCode) {
+        code = -1
+        output += '\n隔离宿主异常退出'
+      }
+      await host.stop()
+    }
+    mock?.close()
+    // 路径只能来自本次 mkdtemp；不清理调用者指定的目录。
+    fs.rmSync(sandbox, { recursive: true, maxRetries: 6, retryDelay: 200 })
+  }
+  if (live) output = output.replaceAll(process.env.KEMO_GATEWAY_API_KEY, '[redacted]')
+  fs.writeFileSync(log, output)
+  const ok = code === 0 && !timedOut && !interrupted
+  if (!ok) console.error(output.slice(-1800))
+  return { suite: name, ok, exit_code: code, signal, timed_out: timedOut,
+    duration_ms: Date.now() - start, log: path.relative(root, log).replaceAll('\\', '/') }
 }
-const summaryPath = path.join(outDir, 'run-all-summary.json')
-fs.writeFileSync(summaryPath, `${JSON.stringify(summary, null, 2)}\n`)
-console.log(`\n${summary.passed}/${summary.total} suites passed${skipped.length > 0 ? `；跳过 ${skipped.length} 个特殊宿主套件（未计入总数）` : ''}; summary: ${path.relative(repoRoot, summaryPath)}`)
-process.exit(summary.ok ? 0 : 1)
+
+let error
+try {
+  prepare()
+  if (skipped.length) console.log('已显式排除，不计入通过：', skipped)
+  for (const [i, job] of jobs.entries()) {
+    if (interrupted) break
+    console.log('[' + (i + 1) + '/' + jobs.length + '] ' + job.name)
+    const result = await run(job)
+    results.push(result)
+    console.log(result.ok ? 'PASS' : 'FAIL', result.duration_ms + ' ms')
+  }
+} catch (err) {
+  error = err.message
+  console.error(err)
+}
+const passed = results.filter(result => result.ok).length
+const summary = { ok: !error && !interrupted && passed === jobs.length, profile, filter, total: jobs.length, passed,
+  failed: results.length - passed, not_run: jobs.slice(results.length).map(job => job.name),
+  skipped, interrupted, error, duration_ms: Date.now() - started, results }
+fs.writeFileSync(summaryPath, JSON.stringify(summary, null, 2) + '\n')
+console.log(passed + '/' + jobs.length + ' suites passed · ' + summaryPath)
+process.exitCode = summary.ok ? 0 : 1

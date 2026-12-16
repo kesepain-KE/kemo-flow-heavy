@@ -1,22 +1,13 @@
 // 最终验收演示：全新注册包 kemo.demo.json-tools（JSON 抽取 → 模板渲染 → 人工审批 → 文件输出）
 // 验证：注册包安装（热重载）→ 数据契约校验 → 包提供的配置面板（声明式 + Bridge 组件）→
 // 运行 → 人工审批挂起/恢复 → 节点输出与产物事件。全程不修改核心框架。
-// 运行前提：宿主 serve 已在 http://127.0.0.1:8790 启动，apps/studio/dist 已构建。
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import puppeteer from 'puppeteer-core'
+import { executablePath } from './support/browser.mjs'
 
-const BASE = process.env.KEMO_E2E_BASE ?? 'http://127.0.0.1:8790'
-const EDGE_CANDIDATES = [
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-]
-const executablePath = EDGE_CANDIDATES.find((candidate) => fs.existsSync(candidate))
-if (!executablePath) {
-  console.error('找不到 Edge/Chrome 可执行文件')
-  process.exit(2)
-}
+import { base as BASE } from './support/base.mjs'
 
 const outDir = path.join(import.meta.dirname, 'out')
 fs.mkdirSync(outDir, { recursive: true })
@@ -144,6 +135,7 @@ try {
   ).asElement()
   check('找到字段抽取节点', Boolean(extractNode))
   await extractNode?.click()
+  await page.click('.custom-fields > summary')
   const frameElement = await page.waitForSelector('.ui-bridge-frame', { timeout: 8000 }).catch(() => null)
   check('检查器渲染注册包 Bridge 面板', Boolean(frameElement))
   const frame = frameElement ? await frameElement.contentFrame() : null
@@ -155,7 +147,7 @@ try {
   check('Bridge 面板读到节点配置', panelPaths === 'order.id\norder.amount\ncustomer.name', JSON.stringify(panelPaths))
   if (frame) {
     await frame.click('#sample')
-    await wait(800)
+    await page.waitForFunction(value => document.querySelector('#cfg-paths')?.value === value, {}, SAMPLE_PATHS.join('\n'))
   }
   const declaredPaths = await page.$eval('#cfg-paths', (element) => element.value).catch(() => null)
   check(

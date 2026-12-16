@@ -5,17 +5,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import puppeteer from 'puppeteer-core'
+import { executablePath } from './support/browser.mjs'
 
-const BASE = process.env.KEMO_E2E_BASE ?? 'http://127.0.0.1:8790'
-const EDGE_CANDIDATES = [
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-]
-const executablePath = EDGE_CANDIDATES.find((candidate) => fs.existsSync(candidate))
-if (!executablePath) {
-  console.error('找不到 Edge/Chrome 可执行文件')
-  process.exit(2)
-}
+import { base as BASE } from './support/base.mjs'
 const outDir = path.join(import.meta.dirname, 'out')
 fs.mkdirSync(outDir, { recursive: true })
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))

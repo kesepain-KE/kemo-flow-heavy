@@ -1,21 +1,12 @@
 // KEMO-FLOW-HEAVY 工作台端到端冒烟：
 // 创建独立夹具工作流 → 加载 → 选中编辑 → 新增移动模块 → 连线 → 保存 → 运行成功 → 删除夹具。
-// 运行前提：宿主 serve 已在 http://127.0.0.1:8790 启动，且 apps/studio/dist 已构建。
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import puppeteer from 'puppeteer-core'
+import { executablePath } from './support/browser.mjs'
 
-const BASE = process.env.KEMO_E2E_BASE ?? 'http://127.0.0.1:8790'
-const EDGE_CANDIDATES = [
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-]
-const executablePath = EDGE_CANDIDATES.find((candidate) => fs.existsSync(candidate))
-if (!executablePath) {
-  console.error('找不到 Edge/Chrome 可执行文件')
-  process.exit(2)
-}
+import { base as BASE } from './support/base.mjs'
 
 const outDir = path.join(import.meta.dirname, 'out')
 fs.mkdirSync(outDir, { recursive: true })
@@ -197,13 +188,14 @@ try {
   await wait(400)
   check('编辑后出现未保存标记', Boolean(await page.$('.dirty-dot')))
 
-  // 2. 从调色板新增“文本小写”模块，并移动到画布下方空白处
+  // 2. 从调色板新增“词数统计”模块，并移动到画布下方空白处
   const beforeIds = await page.evaluate(() =>
     [...document.querySelectorAll('.react-flow__node')].map((node) => node.getAttribute('data-id')),
   )
-  const lowerItem = await byText('.module-item', '文本小写')
-  check('找到文本小写模块项', Boolean(lowerItem))
-  await lowerItem.click()
+  await page.click('.activity [aria-label="模块库"]')
+  const countItem = await byText('.module-item', '词数统计')
+  check('找到词数统计模块项', Boolean(countItem))
+  await countItem.click()
   await wait(700)
   const afterIds = await page.evaluate(() =>
     [...document.querySelectorAll('.react-flow__node')].map((node) => node.getAttribute('data-id')),
@@ -224,12 +216,12 @@ try {
   }
   check('移动后仍为 4 节点', (await nodeTitles()).length === 4)
 
-  // 3. 转大写输出 → 文本小写输入 连线
+  // 3. 转大写输出 → 词数统计输入 连线
   const upperNode = await nodeByTitle('转大写')
-  const lowerNode = await nodeByTitle('文本小写')
-  check('找到转大写/文本小写节点', Boolean(upperNode) && Boolean(lowerNode))
+  const countNode = await nodeByTitle('词数统计')
+  check('找到转大写/词数统计节点', Boolean(upperNode) && Boolean(countNode))
   const from = await handlePoint(upperNode, true)
-  const to = await handlePoint(lowerNode, false)
+  const to = await handlePoint(countNode, false)
   check('端口 Handle 可定位', Boolean(from) && Boolean(to), JSON.stringify({ from, to }))
   if (from && to) {
     await dragMouse(from, to)

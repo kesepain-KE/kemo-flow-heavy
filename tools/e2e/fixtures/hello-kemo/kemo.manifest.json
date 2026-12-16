@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "id": "kemo.demo.hello-kemo",
+  "version": "0.1.0",
+  "display": {
+    "name": "Hello KEMO",
+    "description": "最小示例注册包：自带执行器与问候模块。",
+    "icon": "spark",
+    "category": "demo",
+    "tags": ["demo", "hello"]
+  },
+  "compat": {
+    "kemo": ">=0.1.0 <1.0.0"
+  },
+  "permissions": ["process.spawn"],
+  "resources": {
+    "cpu_millicores": 200,
+    "memory_mb": 64,
+    "network": false
+  },
+  "contributions": [
+    {
+      "kind": "executor",
+      "id": "node-executor",
+      "display": { "name": "Hello KEMO Node 执行器" },
+      "languages": ["javascript"],
+      "transport": "process",
+      "entry": "runner.js",
+      "protocol": "kemo.contracts/executor/v1",
+      "capabilities": {
+        "streaming": false,
+        "cancel": true,
+        "interaction": false,
+        "artifacts": false,
+        "resume": false
+      }
+    },
+    {
+      "kind": "module",
+      "id": "greet",
+      "display": { "name": "问候" },
+      "module_type": "script",
+      "contract": {
+        "ports": {
+          "inputs": [
+            {
+              "id": "name",
+              "label": "名字",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ],
+          "outputs": [
+            {
+              "id": "greeting",
+              "label": "问候",
+              "data_type": "string",
+              "dimension": "single",
+              "required": true
+            }
+          ]
+        }
+      },
+      "implementation": {
+        "type": "executor",
+        "executor": "kemo.demo.hello-kemo/node-executor",
+        "entry": "modules/greet.js"
+      },
+      "limits": {
+        "timeout_seconds": 15,
+        "max_output_bytes": 65536
+      },
+      "ui": [
+        {
+          "mount": "node_body",
+          "kind": "declarative",
+          "title": "问候设置",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "prefix": {
+                "type": "string",
+                "title": "问候前缀",
+                "default": "你好",
+                "x-ui-widget": "text"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,11 +1,6 @@
 // KEMO-FLOW-HEAVY KEMO Gateway 独占模式验收（E2E）
 //
-// 前提：
-//   1) 宿主以独占模式启动（KEMO_GATEWAY_ONLY=true，并注入 KEMO_GATEWAY_BASE_URL /
-//      KEMO_GATEWAY_API_KEY / KEMO_GATEWAY_PACKAGE_SHA256）；
-//   2) 默认地址 http://127.0.0.1:8791，可用 KEMO_E2E_ENFORCED_BASE 覆盖；
-//   3) 网关可访问（用于实时目录查询与一次真实对话）。
-//
+// 调度器默认提供离线独占宿主，仅 test:live 使用显式指定的真实网关。
 // 验证：
 //   - /api/models 只返回宿主实时聚合的网关目录（mode=enforced）；
 //   - 探活只走官方适配器，拒绝 adapter/base_url/api_key 覆盖；
@@ -14,8 +9,8 @@
 //   - 运行期拒绝不在实时目录中的模型（gateway_model_unavailable）。
 import process from 'node:process'
 
-const BASE = process.env.KEMO_E2E_ENFORCED_BASE ?? 'http://127.0.0.1:8791'
-const MODEL = process.env.KEMO_E2E_GATEWAY_MODEL ?? 'command-code-deepseek-deepseek-v4.1-flash'
+import { base as BASE } from './support/base.mjs'
+const MODEL = process.env.KEMO_E2E_GATEWAY_MODEL
 
 const api = async (method, path, body) => {
   const response = await fetch(`${BASE}/api${path}`, {
@@ -109,7 +104,7 @@ async function main() {
     JSON.stringify(models.gateway?.policy ?? {}),
   )
   const modelIds = (models.models ?? []).map((item) => item.id)
-  check('目录包含真实模型', modelIds.includes(MODEL), modelIds.join(','))
+  check('目录包含指定模型', modelIds.includes(MODEL), modelIds.join(','))
   const catalog = models.gateway?.catalog
   check('目录快照可达且计数一致', catalog?.reachable === true && catalog?.count === modelIds.length, JSON.stringify(catalog?.count ?? ''))
 
@@ -124,7 +119,7 @@ async function main() {
   // ---------------------------------------------------------------- 探活
   const probe = await mustOk('POST', '/models/probe', { model: MODEL })
   check('官方适配器探活成功', probe.ok === true && probe.result?.reachable === true, JSON.stringify(probe.result?.count ?? ''))
-  check('探活不暴露 base_url 之外的密钥', JSON.stringify(probe).includes('kg_') === false)
+  check('探活不暴露 base_url 之外的密钥', !JSON.stringify(probe).includes('kg_') && !JSON.stringify(probe).includes('demo-gateway-key'))
 
   const rejectedAdapter = await api('POST', '/models/probe', { adapter: 'kemo.builtin.kemo-gateway/kemo-gateway' })
   check(
@@ -149,10 +144,15 @@ async function main() {
   check('保存对话工作流', chat.saved.status < 300, JSON.stringify(chat.saved.json?.error?.code ?? chat.saved.status))
   const validation = await mustOk('POST', `/workflows/${chat.workflowId}/validate`, {})
   check('对话工作流静态校验通过', validation.valid === true, JSON.stringify(validation.problems ?? []))
+  const temporaryKey = await api('POST', `/workflows/${chat.workflowId}/runs`, {
+    revision: chat.saved.json.workflow.revision,
+    gateway_keys: { api: { base_url: 'http://127.0.0.1:8531', api_key: 'test-only' } },
+  })
+  check('独占模式拒绝运行临时密钥', temporaryKey.status === 403 && temporaryKey.json?.error?.code === 'gateway_policy_violation')
   const run = await runAndCollect(chat.workflowId)
   check('对话运行成功', run.detail?.state === 'succeeded', `${run.detail?.state} ${run.detail?.error?.message ?? ''}`)
   const chatOutput = run.nodes?.find((item) => item.node_id === 'chat')?.outputs?.text?.[0]?.value
-  check('对话输出非空（宿主注入的网关密钥）', typeof chatOutput === 'string' && chatOutput.trim().length > 0, JSON.stringify(chatOutput ?? ''))
+  check('对话输出非空（宿主注入的网关密钥）', typeof chatOutput === 'string' && chatOutput.trim().length > 0, '字符数=' + (chatOutput?.length ?? 0))
   check(
     '节点日志记录网关调用',
     (run.events ?? []).some((event) => event.type === 'node.log' && event.node_id === 'chat' && String(event.payload?.message ?? '').includes('KEMO Gateway')),

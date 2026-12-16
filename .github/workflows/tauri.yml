@@ -1,14 +1,4 @@
-name: KEMO-FLOW-HEAVY Desktop
-
-# 构建 Windows 桌面版（Tauri 2，内置 Rust 宿主进程）。
-#
-# 产物：
-#   * apps/desktop/target/release/bundle/nsis/*.exe  —— NSIS 安装器
-#   * apps/desktop/target/release/kemo-desktop.exe   —— 未打包主程序（调试用）
-#
-# 说明：
-#   * 桌面端不依赖 Python/外部 sidecar：kemo-server 以库形式嵌入 kemo-desktop 进程。
-#   * 安装器配置见 apps/desktop/tauri.conf.json 的 bundle.windows.nsis。
+name: KEMO-FLOW-HEAVY Distribution
 
 on:
   push:
@@ -22,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: kemo-desktop-${{ github.ref }}
+  group: kemo-distribution-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -30,105 +20,124 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  build-windows:
-    name: Windows x64 (NSIS)
-    runs-on: windows-latest
-    timeout-minutes: 60
+  # main 和 PR 上 ci.yml 已独立运行；版本标签必须等待同一提交的全部测试。
+  release-tests:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    uses: ./.github/workflows/ci.yml
 
+  package:
+    name: ${{ matrix.system }} x64 / build and clean install
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            system: windows
+          - os: ubuntu-24.04
+            system: linux
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node 22
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
         with:
-          node-version: "22"
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        # 版本由根 package.json 的 packageManager 字段统一声明。
-
-      - name: Setup Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/desktop -> target
-
-      - name: Toolchain versions
-        run: |
-          node --version
-          pnpm --version
-          rustc --version
-          cargo --version
-
-      - name: Install JS dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Quality checks
-        run: pnpm check
-
-      - name: Build Studio bundle
-        run: pnpm --filter @kemo/studio build
-
-      - name: Build test host
-        run: cargo build -p kemo-cli
-
-      - name: Start test host
+          persist-credentials: false
+      - name: Reject tracked private configuration
         shell: pwsh
         run: |
-          $data = Join-Path $env:TEMP "kemo-e2e-data"
-          $out = Join-Path $env:TEMP "kemo-e2e-host.log"
-          $err = Join-Path $env:TEMP "kemo-e2e-host.err.log"
-          New-Item -ItemType Directory -Force -Path $data | Out-Null
-          $binary = Join-Path (Get-Location) "target\debug\kemo.exe"
-          $env:KEMO_RESIDENT_IDLE_SECS = "5"
-          $proc = Start-Process -FilePath $binary -ArgumentList @("serve", "--repo-root", ".", "--data-dir", $data, "--port", "8790") -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
-          Set-Content -Path $env:RUNNER_TEMP "kemo-e2e-host.pid" -Value $proc.Id
-          $ready = $false
-          for ($i = 0; $i -lt 120; $i++) {
-            try {
-              $health = Invoke-RestMethod -Uri "http://127.0.0.1:8790/api/health" -TimeoutSec 1
-              if ($health.ok) { $ready = $true; break }
-            } catch {}
-            Start-Sleep -Milliseconds 250
-          }
-          if (-not $ready) {
-            Get-Content $err -ErrorAction SilentlyContinue
-            throw "E2E 宿主未就绪"
-          }
-
-      - name: Full E2E suite
-        run: pnpm test:e2e
-
-      - name: Stop test host
-        if: always()
+          if (git ls-files -- config/kemo.toml) { throw "禁止提交本机私有配置" }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: pnpm/action-setup@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop -> target
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build:server
+      - name: Test server outside checkout with no system Node
         shell: pwsh
         run: |
-          $pidFile = Join-Path $env:RUNNER_TEMP "kemo-e2e-host.pid"
-          if (Test-Path $pidFile) {
-            $hostProcessId = [int](Get-Content $pidFile)
-            Stop-Process -Id $hostProcessId -Force -ErrorAction SilentlyContinue
-          }
-
-      - name: Build desktop installer (NSIS)
+          $files = @(Get-ChildItem target/deliveries/*-server-*)
+          if ($files.Count -ne 1) { throw '服务器包数量不正确' }
+          node tools/e2e/distribution-smoke.mjs server $files[0].FullName
+      - name: Check Windows desktop
+        if: runner.os == 'Windows'
         working-directory: apps/desktop
-        run: pnpm dlx @tauri-apps/cli@2 build --bundles nsis
-
-      - name: Verify artifacts
         run: |
-          $nsis = Get-ChildItem "apps/desktop/target/release/bundle/nsis/*.exe" -ErrorAction SilentlyContinue
-          if (-not $nsis) { throw "未生成 NSIS 安装包（bundle/nsis 为空）" }
-          $exe = "apps/desktop/target/release/kemo-desktop.exe"
-          if (-not (Test-Path $exe)) { throw "未生成主程序：$exe" }
-          $nsis | ForEach-Object { Write-Host ("installer: {0} ({1:N1} MB)" -f $_.FullName, ($_.Length / 1MB)) }
-
-      - name: Upload desktop artifacts
-        uses: actions/upload-artifact@v4
+          cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked
+      - name: Build Windows installer and portable archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/build-desktop.ps1 -SkipStudio
+      - name: Verify first launch, restart, workflow, uninstall and data isolation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = @(Get-ChildItem target/deliveries/*-setup.exe)
+          $portable = @(Get-ChildItem target/deliveries/*-portable.zip)
+          if ($setup.Count -ne 1 -or $portable.Count -ne 1) { throw '桌面发行物不完整' }
+          node tools/e2e/distribution-smoke.mjs portable $portable[0].FullName
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./tools/e2e/desktop-install-smoke.ps1 -Installer $setup[0].FullName
+      - uses: actions/upload-artifact@v4
         with:
-          name: kemo-flow-heavy-windows-x64
+          name: kemo-flow-heavy-${{ matrix.system }}-x64
+          path: target/deliveries/*
           if-no-files-found: error
-          path: |
-            apps/desktop/target/release/bundle/nsis/*.exe
-            apps/desktop/target/release/kemo-desktop.exe
+
+  verify:
+    needs: package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kemo-flow-heavy-*-x64
+          merge-multiple: true
+          path: target/deliveries
+      - run: node tools/distribute.mjs checksums
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: target/deliveries/SHA256SUMS.txt
+          if-no-files-found: error
+
+  draft:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [release-tests, verify]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kemo-flow-heavy-*-x64
+          merge-multiple: true
+          path: files
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-checksums
+          path: files
+      - name: Verify existing version tag and create draft only
+        working-directory: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sha256sum --strict --check SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
+            --title "kemo-flow-heavy $GITHUB_REF_NAME" ./*.exe ./*.zip ./*.tar.gz SHA256SUMS.txt

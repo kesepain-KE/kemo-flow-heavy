@@ -2,7 +2,8 @@
 // 内容寻址资产 → Range 流式读取 → 运行产物引用 → GC 引用追踪（dry-run/实际删除）→ 手动删除保护。
 import crypto from 'node:crypto'
 
-const BASE = 'http://127.0.0.1:8790/api'
+import { base as hostBase } from './support/base.mjs'
+const BASE = hostBase + '/api'
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function api(path, options = {}) {

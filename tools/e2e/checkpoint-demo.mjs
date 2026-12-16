@@ -1,6 +1,7 @@
 // Phase 1 检查点恢复端到端验证：
 // 运行 → 等待人工交互 → 取消 → 从检查点恢复 → 已完成节点不重跑 → 完成决策 → 成功并产出。
-const BASE = 'http://127.0.0.1:8790/api'
+import { base as hostBase } from './support/base.mjs'
+const BASE = hostBase + '/api'
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function api(path, options = {}) {

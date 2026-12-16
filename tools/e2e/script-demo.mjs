@@ -1,10 +1,9 @@
 // KEMO-FLOW-HEAVY Phase 1 脚本模块演示：
 // 创建夹具工作流（文本常量 → 词数统计），验证 registration package 通过
 // script 贡献提供的模块可直接执行 → 切换统计单位再运行 → 删除夹具。
-// 运行前提：宿主 serve 已在 http://127.0.0.1:8790 启动（自带 text-tools 注册包）。
 import process from 'node:process'
 
-const BASE = process.env.KEMO_E2E_BASE ?? 'http://127.0.0.1:8790'
+import { base as BASE } from './support/base.mjs'
 
 const api = async (method, path, body) => {
   const response = await fetch(`${BASE}/api${path}`, {

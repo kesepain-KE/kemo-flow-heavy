@@ -1,10 +1,9 @@
 // KEMO-FLOW-HEAVY Phase 1 配置模块演示：
 // 提示词配置 + API 配置（均为无 implementation 的静态配置模块）通过 config 边
 // 向“配置组装”模块提供运行时配置 → 校验必填配置绑定 → 运行并检查组装结果。
-// 运行前提：宿主 serve 已在 http://127.0.0.1:8790 启动（自带 text-tools 注册包）。
 import process from 'node:process'
 
-const BASE = process.env.KEMO_E2E_BASE ?? 'http://127.0.0.1:8790'
+import { base as BASE } from './support/base.mjs'
 
 const api = async (method, path, body) => {
   const response = await fetch(`${BASE}/api${path}`, {
