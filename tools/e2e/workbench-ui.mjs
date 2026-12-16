@@ -144,6 +144,7 @@ try {
   await page.waitForSelector('.selection-count')
   await page.click('.node-menu button')
   await page.waitForFunction(() => document.querySelectorAll('.react-flow__node').length === 5)
+  await page.waitForFunction(() => document.querySelectorAll('.react-flow__edge').length === 3)
   assert.equal((await page.$$('.react-flow__edge')).length, 3)
   await page.keyboard.press('Delete')
   await page.waitForFunction(() => document.querySelectorAll('.react-flow__node').length === 3)

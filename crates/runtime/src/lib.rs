@@ -24,6 +24,15 @@ pub use gateway_policy::{GatewayPolicyConfig, GatewayPolicyError};
 
 use std::path::{Path, PathBuf};
 
+/// 传给解释器的脚本入口使用普通绝对路径。
+/// Windows canonicalize 返回的 `\\?\` 前缀会被部分 Node 入口误解析为 UNC。
+pub fn interpreter_entry_path(entry: &Path) -> String {
+    let path = entry.to_string_lossy();
+    path.strip_prefix(r"\\?\")
+        .unwrap_or(path.as_ref())
+        .to_owned()
+}
+
 /// 框架版本（由 workspace 统一）。
 pub const FRAMEWORK_VERSION: &str = env!("CARGO_PKG_VERSION");
 

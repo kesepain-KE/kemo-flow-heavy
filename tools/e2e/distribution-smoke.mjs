@@ -19,7 +19,7 @@ const root = mode === 'installed' ? path.resolve(source) : path.join(sandbox, 'K
 const server = mode === 'server'
 const privateRoot = path.join(sandbox, 'KEMO-FLOW-HEAVY-App')
 const config = path.join(privateRoot, 'config/kemo.toml')
-const data = path.join(sandbox, '用户数据')
+const data = path.join(sandbox, 'UserData')
 const env = { HOME: sandbox, TEMP: sandbox, TMP: sandbox, USERPROFILE: sandbox, LOCALAPPDATA: sandbox,
   APPDATA: sandbox, PATH: win ? path.join(process.env.SystemRoot, 'System32') : '/nonexistent' }
 for (const k of ['SystemRoot', 'ComSpec', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'WINDIR', 'PROGRAMDATA']) {

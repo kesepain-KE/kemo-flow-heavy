@@ -82,6 +82,9 @@ try {
   host = await startHost(data, { restartPort, runtime: 'auto_resume = false\n' })
   assert.equal((await c.api('runs/active')).runs.length, 0)
   await page.reload()
+  // 刷新后默认选中最新子运行；显式切回被中断的父运行，避免依赖选项卡渲染顺序。
+  await page.waitForSelector(`.header .tab-badge[title="${manual}"]`)
+  await page.click(`.header .tab-badge[title="${manual}"]`)
   await observe(manual, 'interrupted')
   await page.waitForSelector('.recovery-note button')
   assert.match(await page.$eval('.recovery-note', el => el.textContent), /已关闭自动恢复/)

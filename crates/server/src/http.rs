@@ -620,7 +620,9 @@ async fn probe_model(
     let (program, args) = match state.executors.interpreter_for(&resolved.languages) {
         Some(interpreter) => (
             interpreter,
-            vec![resolved.executor_entry.to_string_lossy().to_string()],
+            vec![kemo_runtime::interpreter_entry_path(
+                &resolved.executor_entry,
+            )],
         ),
         None => (resolved.executor_entry.clone(), resolved.args.clone()),
     };

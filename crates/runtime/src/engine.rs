@@ -22,28 +22,13 @@ use crate::error::RuntimeError;
 use crate::executor::{
     CancelFlag, ExecutionSpec, ExecutorEvent, ExecutorFailure, ExecutorManager, PendingInteractions,
 };
+use crate::interpreter_entry_path;
 use crate::persistence::now_rfc3339;
 use crate::registry::Registry;
 use crate::scheduler::ModuleGovernor;
 use crate::workflow::{
     resolve_with_options, ResolveOptions, ResolvedNode, ResolvedWorkflow, WorkflowDocument,
 };
-
-/// Windows 的 canonicalize 会返回 `\\?\C:\...`。Node 对扩展路径支持良好，
-/// 但测试预加载（NODE_OPTIONS --require）等入口在部分版本会把它误解析为 UNC。
-/// 传给解释器的脚本入口因此去掉设备前缀，仍保持绝对路径。
-#[cfg(windows)]
-fn interpreter_entry_path(entry: &Path) -> String {
-    let path = entry.to_string_lossy();
-    path.strip_prefix(r"\\?\")
-        .unwrap_or(path.as_ref())
-        .to_owned()
-}
-
-#[cfg(not(windows))]
-fn interpreter_entry_path(entry: &Path) -> String {
-    entry.to_string_lossy().into_owned()
-}
 
 /// 顶层节点返回时同步持久化，不能等并发批次中其他节点（例如人工审批）结束。
 pub type CheckpointWriter = Arc<

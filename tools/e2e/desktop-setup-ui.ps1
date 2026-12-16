@@ -2,6 +2,7 @@
 param([int]$ProcessId, [string]$Gateway, [string]$DataDir, [string]$Config)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
 $element = [System.Windows.Automation.AutomationElement]
 $scope = [System.Windows.Automation.TreeScope]::Descendants
 function Find-Control([string]$id) {
