@@ -18,13 +18,15 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/kesepain-KE/kemo-flow-heavy/releases"><strong>下载 Windows 版</strong></a> ·
+  <a href="https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.1.0"><strong>下载 v0.1.0</strong></a> ·
+  <a href="https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.1.0/kemo-flow-heavy-0.1.0-windows-x64-setup.exe">Windows 安装版</a> ·
+  <a href="https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.1.0/kemo-flow-heavy-0.1.0-windows-x64-portable.zip">Windows 免安装版</a> ·
   <a href="docs/KEMO-DISTRIBUTION.md">安装与首次设置</a> ·
   <a href="docs/KEMO-DISTRIBUTION.md#服务器独立解压即可运行">服务器部署</a> ·
   <a href="#从源码启动">源码运行</a>
 </p>
 
-> 首个版本公开前，Releases 可能为空。维护者可从 GitHub Actions 的 Distribution 任务下载通过验收的构建产物。
+> **v0.1.0 已正式发布。** 可从 [GitHub Releases](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.1.0) 下载 Windows 安装版、Windows 免安装版、Windows/Linux 服务器版和 `SHA256SUMS.txt`。安装程序当前未签名，Windows 可能显示未知发布者提示。
 
 ---
 
@@ -151,7 +153,7 @@ Rust 内核负责通用基础设施：契约校验、注册发现、调度、状
 
 ### 直接安装
 
-普通用户不需要编译。Windows x64 下载 `*-setup.exe` 后双击安装，或解压完整的 `*-portable.zip`。首次启动按提示连接网关、选择数据目录。服务器请下载对应平台的 `*-server-*` 包。[选择版本、校验、首次启动和可选组件](docs/KEMO-DISTRIBUTION.md)。
+普通用户不需要编译。从 [v0.1.0 Release](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.1.0) 下载 Windows x64 安装版或免安装版：安装版双击 `*-setup.exe`，免安装版解压完整的 `*-portable.zip` 后运行 `kemo-desktop.exe`。首次启动按提示连接网关、选择数据目录。服务器请下载对应平台的 `*-server-*` 包。[选择版本、校验、首次启动和可选组件](docs/KEMO-DISTRIBUTION.md)。
 
 ### 源码开发环境
 
