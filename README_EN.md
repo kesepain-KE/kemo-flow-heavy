@@ -102,7 +102,13 @@ Workflows, run history, and files live on the host machine. **Local-first does n
 
 ### Install a release
 
-Pick a published build from [GitHub Releases](https://github.com/kesepain-KE/kemo-flow-heavy/releases) and verify it against `SHA256SUMS.txt` from the same release. No compilation is required. The Windows installer is currently unsigned, so Windows may display an unknown publisher warning.
+**v0.2.0 is now available.** Download the files from [GitHub Releases v0.2.0](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.2.0) and verify them against its `SHA256SUMS.txt`. No compilation is required. The Windows installer is currently unsigned, so Windows may display an unknown publisher warning.
+
+- [Windows x64 installer](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.0/kemo-flow-heavy-0.2.0-windows-x64-setup.exe)
+- [Windows x64 portable](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.0/kemo-flow-heavy-0.2.0-windows-x64-portable.zip)
+- [Windows x64 server](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.0/kemo-flow-heavy-0.2.0-server-windows-x64.zip)
+- [Linux x64 server](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.0/kemo-flow-heavy-0.2.0-server-linux-x64.tar.gz)
+- [SHA256 checksums](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.0/SHA256SUMS.txt)
 
 | Platform | How to start |
 |---|---|
@@ -156,7 +162,7 @@ The Rust host validates workflows, schedules nodes, and manages execution. SQLit
 
 ## Current status
 
-The source tree is at [0.2.0](version.json). See [Releases](https://github.com/kesepain-KE/kemo-flow-heavy/releases) for published builds.
+The current release is [0.2.0](version.json). Installers and checksums are available from the [v0.2.0 release](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.2.0).
 
 This version is intended for evaluation by one user on one host. Authentication controls access to a shared workspace; it does not isolate tenants. Extended runs and recovery on a different machine still need validation before unattended production use. Finish active runs and back up your configuration, data, and external modules before upgrading.
 
