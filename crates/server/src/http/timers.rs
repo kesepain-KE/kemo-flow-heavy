@@ -13,6 +13,9 @@ pub(super) async fn watch(state: SharedState) {
     clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         clock.tick().await;
+        if state.maintenance.load(std::sync::atomic::Ordering::Acquire) {
+            continue;
+        }
         let timers = {
             let Ok(store) = state.store.lock() else {
                 return;
@@ -30,11 +33,23 @@ pub(super) async fn watch(state: SharedState) {
         for timer in timers {
             let state = state.clone();
             jobs.spawn(async move {
-                if let Err(err) =
-                    launch_run(state.clone(), timer.id.clone(), Bytes::new(), Some(&timer)).await
+                if let Err(err) = launch_run(
+                    state.clone(),
+                    timer.id.clone(),
+                    Bytes::new(),
+                    Some(&timer),
+                    None,
+                )
+                .await
                 {
+                    if matches!(err.code, "maintenance" | "queue_full") {
+                        return Ok(());
+                    }
                     tracing::warn!(workflow=%timer.id, code=err.code,"定时运行预检未通过");
                     let store = state.store.lock().map_err(|_| internal_lock_error())?;
+                    if state.maintenance.load(std::sync::atomic::Ordering::Acquire) {
+                        return Ok(());
+                    }
                     store.advance_timer(
                         &timer,
                         None,
