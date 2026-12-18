@@ -1,7 +1,7 @@
 {
   "name": "@kemo/client",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "KEMO-FLOW-HEAVY 前端运行时客户端：契约类型与 HTTP 访问层",
   "main": "src/index.ts",

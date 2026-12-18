@@ -1,6 +1,6 @@
 [package]
 name = "kemo-server"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 description = "KEMO-FLOW-HEAVY HTTP/SSE 宿主进程与前端桥接"
 
