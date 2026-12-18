@@ -35,13 +35,13 @@ Studio 静态资源与 API 同端口托管；未构建前端时只提供 API。
 ### GET /api/health
 
 ```json
-{ "ok": true, "product": "KEMO-FLOW-HEAVY", "framework": "0.1.0", "runtime": "rust", "phase": 0 }
+{ "ok": true, "product": "KEMO-FLOW-HEAVY", "framework": "0.2.0", "runtime": "rust", "phase": 2 }
 ```
 
 ### GET /api/contracts/versions
 
 ```json
-{ "framework": "0.1.0",
+{ "framework": "0.2.0",
   "contracts": {
     "manifest": "kemo.contracts/manifest/v1",
     "data": "kemo.contracts/data/v1",
@@ -60,7 +60,7 @@ Studio 静态资源与 API 同端口托管；未构建前端时只提供 API。
 
 ```json
 { "extensions": {
-    "framework_version": "0.1.0",
+    "framework_version": "0.2.0",
     "packages":  [ { "id": "...", "version": "...", "source": "builtin", "contributions": 5 } ],
     "modules":   [ { "ref": "pkg/module", "module_type": "script", "display": {...}, "contract": {...} } ],
     "executors": [ { "ref": "pkg/node-executor", "languages": ["javascript"], "transport": "process",
@@ -252,7 +252,7 @@ curl -s http://127.0.0.1:8790/api/packages/kemo.builtin.text-tools/ui/constant-e
 
 读取已保存的宿主计划，返回 `{"timer":null}`（未启用）或 `{"timer":{"next_at":1797469200000,"last_run":null,"notice":null}}`。`next_at` 为 Unix 毫秒，已结束的一次性计划为 null；`last_run` 为最近定时运行 ID，`notice` 表示错过、已有活动任务或启动失败。受工作台认证保护。
 
-计划随工作流 PUT 原子更新。`kemo.builtin.text-tools/timer` 节点默认关闭；`config.enabled=true` 后配置 `mode=daily` + `time="09:00"`（宿主时区）、`mode=interval` + `minutes=60`（1–525600 整数）或 `mode=once` + `at`（未来 RFC 3339 时刻，含时区）。同一工作流只能启用一个计划。定时创建的 `run.created.payload.trigger` 为 `timer`，使用和手动运行相同的校验、快照、审批、事件与取消入口。实际触发与下一时刻登记同事务提交，超过或等于 60 秒的延迟不补发。活动运行会阻止本次定时触发，但不禁止显式手动运行。
+计划随工作流 PUT 原子更新。`kemo.builtin.text-tools/timer` 节点默认关闭；`config.enabled=true` 后配置 `mode=daily` + `time="09:00"`（宿主时区）、`mode=interval` + `minutes=60`（1–525600 整数）或 `mode=once` + `at`（未来 RFC 3339 时刻，含时区）。同一工作流只能启用一个计划。定时创建的 `run.created.payload.trigger` 为 `timer`，`scheduled_for` 为计划时隙的 Unix 毫秒值，使用和手动运行相同的校验、快照、审批、事件与取消入口。实际触发与下一时刻登记同事务提交，超过或等于 60 秒的延迟不补发。活动运行会阻止本次定时触发，但不禁止显式手动运行。
 
 ### GET /api/workflows/{id}/artifacts
 
@@ -265,6 +265,21 @@ curl -s http://127.0.0.1:8790/api/packages/kemo.builtin.text-tools/ui/constant-e
 ### POST /api/artifacts/save
 
 Windows 回环监听时 `GET /api/health` 返回 `native_export: true`。本机同源页面可手动 `POST /api/artifacts/save`，请求 `{ run_id, seq, directory }`。宿主根据运行产物事件取得文件名和内容，仅接受现有本地目录和支持的文件类型；系统确认后以新建方式写入，不覆盖文件，返回 `{ saved: boolean }`。其他部署使用下载。
+
+### 运行可靠性与接单
+
+以下接口与运行 API 走相同认证。不要将就绪检查误当成匿名存活探针。
+
+| 接口 | 语义 |
+| --- | --- |
+| GET `/api/ready` | 返回 `{ready}`。可接单 200；维护、已满或基础检查异常 503。未认证仍按登录规则处理。 |
+| GET `/api/system/status` | 接单、数据库可写性、目录存在性、并发和队列、待应答、待恢复、待核对数量和最近 8 条、资产字节与上传配额。 |
+| POST `/api/system/maintenance` | `{"enabled":true}` 暂停接收新运行和扫描定时任务，false 恢复。已接单任务继续，可取消和应答。仅本次进程生效。 |
+| GET `/api/runs/{id}/operations` | 返回该次运行最近 500 条外部操作，含 operation_id、execution_id、输入摘要、状态、执行器回执摘要。回执不是计费凭据。 |
+
+`runs` 与 `invoke` 可发送同一个 `Idempotency-Key`（单个 1–128 字符可见 ASCII、不含空格）。键在整个数据库唯一。同键同工作流快照和运行参数复用原 ID；不同内容 409 `idempotency_conflict`。invoke 的等待预算不是运行参数。无键表示新运行；要主动重跑请换新键。不同请求不要复用键。键与参数以摘要登记；未设自动过期。版本校验、网关策略等仍可能先拒绝请求。
+
+并发额度之外最多再接收 32 个排队任务；满时返回 429 `queue_full`，维护时 503 `maintenance`，不创建运行。详见[可靠性验收与回退](KEMO-RELIABILITY.md)。
 
 ### POST /api/workflows/{id}/runs
 
@@ -364,7 +379,7 @@ Windows 回环监听时 `GET /api/health` 返回 `native_export: true`。本机�
     "interaction_id": "int_...",
     "schema": { "title": "是否批准该文本？", "fields": [ { "id": "approve", "label": "...", "type": "approve_reject" } ], "allow_cancel": true },
     "timeout_seconds": 120,          // 可选：执行器声明的等待上限
-    "default_decision": { }          // 可选：超时默认决策
+    "default_decision": { }          // 可选：展示建议值，超时不代表授权
   } }
 
 { "type": "node.interaction_resolved", "payload": { "interaction_id": "int_...", "decision": { ... } } }
@@ -377,13 +392,13 @@ Windows 回环监听时 `GET /api/health` 返回 `native_export: true`。本机�
 ```
 
 - 成功：`{ "accepted": true, "interaction_id": "int_..." }`；
-- 未知 / 已超时：HTTP 404 `not_found`；
-- 决策内容由注册包定义（`ui.schema.json#/$defs/InteractionSchema` 字段），宿主原样回填给执行器。
+- 错误的运行 ID / 未知 / 已消费 / 已取消 / 已超时：HTTP 404 `not_found`；
+- 决策内容由注册包定义（`ui.schema.json#/$defs/InteractionSchema` 字段），宿主原样回填给执行器，但事件只保留 approved 布尔值或 null，不记录自由文本。
 - 等待期间取消运行会终止执行器进程，run 进入 `cancelled`。
 
 Studio 会从事件流自动弹出交互面板（`InteractionPanel.tsx`），按 `schema.fields` 渲染
 `approve_reject` / `single_choice` / `text` / `number` / `slider`，其余类型显示降级说明。
-内置 fixture `kemo.builtin.text-tools/approve` 演示完整链路（`tools/e2e/interaction-demo.mjs`）。
+内置 `kemo.builtin.text-tools/approve` 默认要求明确 `approved: true` 且无矛盾的 approve 选择，否则失败、禁止下游执行。只有显式配置 `mode: "opinion"` 才仅收集意见、驳回后仍可输出文本。交互请求的 `payload.scope` 绑定本次票据、操作、尝试、轮次和对象摘要；应答事件记录 binding 和有效布尔决定。HTTP accepted 表示票据入队，不等于授权成功。应答必须在执行器接收前落库。完整链路（`tools/e2e/interaction-demo.mjs`）。
 
 ### 宿主重启与检查点恢复
 
@@ -391,7 +406,7 @@ Studio 会从事件流自动弹出交互面板（`InteractionPanel.tsx`），按
 
 - `GET /api/runs/{id}` 的 `recovery` 为 null 或 `{parent_id,workflow_id,child_id,reason}`。在父运行上查后续 ID；没有子运行时，`reason` 说明为什么需人工确认。沿 `child_id` 查找时验证工作流归属并防止循环。
 - `run.created.payload.restart` 的 `version`、`eligible`、`depth` 分别表示检查点策略版本、初步资格、连续自动恢复次数。接续事件另有 `automatic` 区分自动与手动。
-- 同一条宿主中断恢复记录只能产生一个子运行，重复或并发提交返回 409 `already_resumed`，应重新获取父记录。普通已结束任务的主动重跑不受此限制。恢复请求不会复用原审批。
+- 任何终态检查点只能产生一个直接子运行，重复或并发提交返回 409 `already_resumed`，应重新获取父记录。主动新建运行不受此限制。等待中的旧票据不复用。操作结果未知返回 409 `outcome_unknown`；缺少可信授权或执行身份的旧检查点可能返回 409 `legacy_checkpoint`。
 - 检查点输出无法解析返回 409 `checkpoint_invalid`；文件缺失或内容摘要不符返回 409 `checkpoint_missing_file`。自动检查失败时保留父记录供核对，不为该任务生成子运行。
 
 每次创建 run 时都会把解析后的工作流快照持久化（`snapshot_json`），终态 run 可据此恢复：
@@ -408,9 +423,10 @@ POST /api/runs/{id}/resume
 
 - 仅 `succeeded` / `failed` / `cancelled` / `interrupted` 的 run 可恢复；`running` / `waiting_interaction` 返回 409 `run_not_finished`；
 - 新 run 的 `run.created` 事件带 `trigger:"resume"`、`parent_run_id`、`resumed_nodes`、`skipped_nodes`；
-- 已完成节点（`node_runs.state=succeeded` 且有 outputs）直接播种、不重跑；被跳过节点保持跳过；`attempt` 计数、控制门激活状态与回环迭代次数从父 run 事件重放恢复；
+- 手动和自动都要求 `run.created.payload.checkpoint_version=2`、完整父链、连续事件、有效快照和节点提交证明。旧格式、损坏或持久化失败、回环预算耗尽、外部已完成但缺本地交付分别返回 409 `legacy_checkpoint` / `checkpoint_invalid` / `loop_budget_exceeded` / `delivery_incomplete`，不创建子运行。缺失或损坏的文件可能先返回 `checkpoint_missing_file`。
+- 已完成节点通过校验后直接播种、不重跑；被跳过节点保持跳过；`attempt` 计数、控制门激活状态与回环迭代次数从父 run 事件重放恢复；
 - 若要继承的成功节点输出中缺少必需的文件端口，或该端口的文件列表为空，返回 409 `checkpoint_missing_file`。请重新运行工作流以生成所需文件；
-- 父 run 的节点记录会复制到新 run 便于历史展示；审批等运行期交互会重新发起；
+- 父 run 的节点记录会复制到新 run 便于历史展示；未决审批会重新发起，已批准但仍有未完成目标时不继承授权；
 - 无快照（旧数据）返回 422 `snapshot_missing`，快照无法解析返回 422 `snapshot_invalid`；
 - Studio 运行历史面板对终态运行提供「恢复」按钮（`tools/e2e/checkpoint-ui.mjs`）。
 
@@ -468,8 +484,8 @@ POST /api/runs/{id}/resume
 - `POST /api/assets?file_name=&source=`：请求体为原始字节（`Content-Type` 即资产 MIME），单次上限 64 MiB；返回 `201 {"asset": AssetRecord}`，`asset_id = "sha256:<hex>"`；同内容重复上传幂等（刷新 MIME/文件名/source）。资产库配额默认 512 MiB（`KEMO_ASSET_QUOTA_BYTES` 覆盖），超配额返回 `413 asset_quota_exceeded`（`details` 含 `used_bytes`/`incoming_bytes`/`quota_bytes`）。
 - `GET /api/assets?limit=`：按创建时间倒序返回 `{"assets": [AssetRecord]}`（limit 1–500，默认 100）。
 - `GET /api/assets/{asset_id}`：返回元数据；表内缺失但 CAS 实体存在时按 0 字节合成 `source:"artifact"` 记录，否则 404。
-- `DELETE /api/assets/{asset_id}`：删除未引用资产（元数据 + CAS 实体）；仍被工作流/运行快照/节点输出/事件引用时返回 `409 asset_referenced`。
-- `POST /api/assets/gc?grace_seconds=&dry_run=`：回收未引用且创建时间早于宽限期的资产。`grace_seconds` 默认 86400，`dry_run=true` 只统计。响应 `{ grace_seconds, cutoff, dry_run, scanned, referenced, within_grace, kept, deleted, freed_bytes, deleted_assets }`。
+- `DELETE /api/assets/{asset_id}`：删除未引用资产（元数据 + CAS 实体）；仍被工作流/运行快照/节点输出/事件/节点缓存引用时返回 `409 asset_referenced`。
+- `POST /api/assets/gc?grace_seconds=&dry_run=`：回收未引用且创建时间早于宽限期的资产。`grace_seconds` 默认 86400，缺省或 `dry_run=true` 只统计，显式 `dry_run=false` 才删除。响应 `{ grace_seconds, cutoff, dry_run, scanned, referenced, within_grace, kept, deleted, estimated_bytes, freed_bytes, deleted_assets, failed_assets }`。为兼容旧客户端，预览时 deleted、deleted_assets 表示候选，estimated_bytes 为预计大小，freed_bytes 为 0；执行时仅确认删除实体才计入 freed_bytes，文件删除失败保留索引并列出 ID。
 - `GET /api/assets/{asset_id}/content?mime=&file_name=&download=true`：流式返回原始字节；启用网页认证时强制 `Cache-Control: no-store`，免登录本机保留 `Cache-Control: public, max-age=31536000, immutable`。响应带 `Accept-Ranges: bytes` 与 `filename*=UTF-8''…`；支持 `Range: bytes=start-end` / `bytes=start-` / `bytes=-suffix`（返回 `206` + `Content-Range`，不可满足返回 `416`）；`download=true` 时 `Content-Disposition: attachment`。
   - 下载某次交付时，可同时传入 `run_id` 和 `seq`（对应 `node.artifact` 的运行 ID 和事件序号）。宿主核对资产摘要并使用该事件的文件名与 MIME，不受同内容的其他交付影响。只传一个参数返回 400；事件不存在或与资产不匹配返回 404。不传这两个参数时仍按资产库元数据下载。
 - `AssetRecord`：`{ asset_id, mime_type, file_name?, size_bytes, sha256, source, created_at }`。
