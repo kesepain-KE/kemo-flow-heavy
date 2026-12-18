@@ -11,7 +11,7 @@ const win = process.platform === 'win32'
 const ext = win ? '.exe' : ''
 const system = win ? 'windows' : 'linux'
 const [action, arg] = process.argv.slice(2)
-const version = JSON.parse(fs.readFileSync('package.json')).version
+const { version } = JSON.parse(fs.readFileSync('version.json'))
 const prefix = 'kemo-flow-heavy-' + version
 const desktop = 'apps/desktop'
 const cli = path.resolve(process.env.CARGO_TARGET_DIR || 'target', 'release/kemo' + ext)
@@ -22,9 +22,19 @@ const manifest = JSON.parse(fs.readFileSync(desktop + '/tauri.conf.json'))
 const hash = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 const run = (exe, args, opts = {}) => execFileSync(exe, args, { windowsHide: true, encoding: 'utf8', ...opts }).trim()
 const versionOf = file => fs.readFileSync(file, 'utf8').match(/^version\s*=\s*"(.+)"/m)?.[1]
-if (manifest.version !== version || versionOf('Cargo.toml') !== version ||
-    versionOf(desktop + '/Cargo.toml') !== version || !/^\d+\.\d+\.\d+$/.test(version)) throw Error('请同步项目、桌面和 Cargo 版本号')
+if (typeof version !== 'string' || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)) {
+  throw Error('version.json 必须指定正式版本号 x.y.z')
+}
+for (const file of ['package.json', 'apps/studio/package.json', 'packages/client/package.json', 'tools/e2e/package.json',
+  desktop + '/tauri.conf.json', 'Cargo.toml', desktop + '/Cargo.toml']) {
+  const actual = file.endsWith('.toml') ? versionOf(file) : JSON.parse(fs.readFileSync(file)).version
+  if (actual !== version) throw Error(file + ' 版本 ' + actual + ' 与 version.json 的 ' + version + ' 不一致')
+}
 if (process.env.GITHUB_REF_TYPE === 'tag' && process.env.GITHUB_REF_NAME !== 'v' + version) throw Error('版本标签与软件版本不一致')
+if (action === 'check-version') {
+  console.log('KEMO-FLOW-HEAVY v' + version)
+  process.exit(0)
+}
 if (process.arch !== 'x64' || !['win32', 'linux'].includes(process.platform)) throw Error('发行包仅支持 Windows / Linux x64')
 fs.mkdirSync(output, { recursive: true })
 
@@ -39,6 +49,8 @@ function stage(dir) {
   const license = ['LICENSE', '../LICENSE'].map(p => path.resolve(path.dirname(process.execPath), p))
     .find(p => fs.existsSync(p) && fs.readFileSync(p, 'utf8').includes('Node.js'))
   if (!license) throw Error('找不到 Node.js 发行版 LICENSE，请使用官方 Node.js 24 发行版')
+  if (run(cli, ['--version']) !== 'kemo ' + version) throw Error('CLI 版本与 version.json 不一致，请重新构建')
+  copy('version.json', path.join(dir, 'version.json'))
   copy(process.execPath, path.join(dir, node))
   copy(license, path.join(dir, 'runtime/Node-LICENSE.txt'))
   function tree(folder, depth, allowed) {
