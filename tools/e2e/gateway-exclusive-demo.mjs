@@ -151,6 +151,10 @@ async function main() {
   check('独占模式拒绝运行临时密钥', temporaryKey.status === 403 && temporaryKey.json?.error?.code === 'gateway_policy_violation')
   const run = await runAndCollect(chat.workflowId)
   check('对话运行成功', run.detail?.state === 'succeeded', `${run.detail?.state} ${run.detail?.error?.message ?? ''}`)
+  const journal = (await mustOk('GET', `/runs/${run.runId}/operations`)).operations
+  const chatStart = run.events.find(e => e.type === 'node.started' && e.node_id === 'chat')
+  check('外部调用操作身份与本地回执', journal.some(op => op.operation_id === chatStart.payload.operation_id &&
+    op.execution_id === chatStart.execution_id && op.state === 'completed' && /^[0-9a-f]{64}$/.test(op.receipt)))
   const chatOutput = run.nodes?.find((item) => item.node_id === 'chat')?.outputs?.text?.[0]?.value
   check('对话输出非空（宿主注入的网关密钥）', typeof chatOutput === 'string' && chatOutput.trim().length > 0, '字符数=' + (chatOutput?.length ?? 0))
   check(

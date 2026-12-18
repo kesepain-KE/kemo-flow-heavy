@@ -123,7 +123,9 @@ const afterDry = await fetch(contentUrl)
 check('dry-run 不实际删除内容', afterDry.status === 200, `${afterDry.status}`)
 
 // 5) 实际 GC：未引用资产被删除，引用产物仍在。
-const gc = (await api(`/assets/gc?grace_seconds=0`, { method: 'POST', body: {} })).payload
+const preview = (await api('/assets/gc?grace_seconds=0', { method: 'POST', body: {} })).payload
+check('默认预览且只统计预计空间', preview.dry_run && preview.freed_bytes === 0 && preview.estimated_bytes >= payload.length && (await fetch(contentUrl)).ok)
+const gc = (await api(`/assets/gc?grace_seconds=0&dry_run=false`, { method: 'POST', body: {} })).payload
 check('实际 GC 删除未引用资产', !gc.dry_run && gc.deleted_assets.includes(assetId), `freed=${gc.freed_bytes} bytes`)
 check('GC 不删除被引用产物', !gc.deleted_assets.includes(referencedAsset))
 const gone = await fetch(contentUrl)

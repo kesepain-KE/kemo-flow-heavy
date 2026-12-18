@@ -11,6 +11,7 @@ import { client, node, until } from './support/workflow.mjs'
 import { mock, gatewayBase, GATEWAY_KEY } from './support/gateway.mjs'
 import { stopTree } from './support/host.mjs'
 
+const { version } = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, '../../version.json')))
 const [mode, source] = process.argv.slice(2)
 const win = process.platform === 'win32'
 const suffix = win ? '.exe' : ''
@@ -57,6 +58,9 @@ async function ready() {
     try { return (await c.api('health')).ok } catch { return false }
   }, '宿主启动')
   const ext = (await c.api('extensions')).extensions
+  assert.equal((await c.api('health')).framework, version)
+  assert.equal((await c.api('contracts/versions')).framework, version)
+  assert.equal(ext.framework_version, version)
   assert.equal(ext.gateway_policy.mode, 'enforced')
   assert.deepEqual(ext.errors, [])
   const html = await (await fetch(base)).text()
@@ -78,6 +82,7 @@ try {
     fs.mkdirSync(root)
     execFileSync('tar', ['-xf', path.resolve(source), '-C', root])
   }
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'version.json'))).version, version)
   for (const rel of ['data-kemo', 'tools/agent-runtimes/node_modules', '.env', '.git']) assert.ok(!fs.existsSync(path.join(root, rel)))
   for (const rel of ['runtime/node' + suffix, 'runtime/Node-LICENSE.txt', 'tools/agent-runtimes/package-lock.json',
     'apps/studio/dist/index.html', 'extensions/builtin/kemo-gateway/kemo.manifest.json']) assert.ok(fs.statSync(path.join(root, rel)).isFile())

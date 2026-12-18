@@ -58,6 +58,12 @@ try {
   assert.deepEqual(await page.$$eval('.activity button', buttons => buttons.map(b => b.ariaLabel)),
     ['资源管理器', '模块库', '资产文档', '工作台设置'])
   await page.click('.workbench-settings')
+  await page.click('.settings-tabs [data-section="status"]')
+  await page.waitForSelector('.host-status [data-ready="true"]')
+  assert.match(await page.$eval('.host-status', el => el.innerText), /待核对操作/)
+  await page.$eval('.key-dialog', el => Promise.all(el.getAnimations().map(a => a.finished)).then(() => true))
+  await page.screenshot({ path: path.join(out, 'system-status.png') })
+  await page.click('.settings-tabs button:first-child')
   const fontSize = () => page.$eval('.node-title', el => getComputedStyle(el).fontSize)
   assert.equal(await fontSize(), '13px')
   await page.focus('.font-setting input')
