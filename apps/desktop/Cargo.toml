@@ -1,6 +1,6 @@
 [package]
 name = "kemo-desktop"
-version = "0.1.0"
+version = "0.2.0"
 description = "KEMO-FLOW-HEAVY 桌面外壳（Tauri 2）：内嵌 Rust 宿主与 Studio 工作台"
 authors = ["KEMO-FLOW-HEAVY contributors"]
 edition = "2021"

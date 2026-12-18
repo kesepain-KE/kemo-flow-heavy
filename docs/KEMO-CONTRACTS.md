@@ -22,7 +22,7 @@
   "id": "kemo.builtin.text-tools",      // 包 ID：^[a-z][a-z0-9._-]{2,127}$
   "version": "0.1.0",                   // 严格 SemVer
   "display": { "name": "文本工具", "description": "..." },
-  "compat": { "kemo": ">=0.1.0 <0.2.0" },
+  "compat": { "kemo": ">=0.2.0 <0.3.0" },
   "dependencies": [{ "package": "...", "range": "..." }],
   "permissions": ["workspace.read", "process.spawn"],
   "resources": { "cpu_millicores": 500, "memory_mb": 128, "network": false },

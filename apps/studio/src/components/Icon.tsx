@@ -60,6 +60,7 @@ const paths = {
   decision: 'M12 3l6 6-6 6-6-6z M6 9H3v10h4 M18 9h3v10h-4',
   prompt: 'M4 4h16v13H9l-5 4z M8 9h8 M8 13h5',
   search: 'M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0ZM16 16l5 5',
+  pulse: 'M2 12h5l3-8 4 16 3-8h5',
   history: 'M3 11a9 9 0 1 1 2.5 7 M3 5v6h6 M12 7v5l3 2',
   save: 'M4 3h13l4 4v14H3V4z M7 3v6h9V3 M7 21v-8h10v8',
   check: 'm5 12 4 4L19 6',

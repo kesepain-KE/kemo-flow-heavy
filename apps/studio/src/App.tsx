@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
+import { version as projectVersion } from '../../../version.json'
 import type { Connection, ReactFlowInstance } from '@xyflow/react'
 import { applyInteractions, useEditors, renameEditor, tabName, watchRun, type StudioFlowNode, type Editor } from './lib/editors'
+import { HostStatus } from './components/HostStatus'
 import { ActivityBar, EditorTabs, Settings, usePreferences, type SideView } from './components/Workbench'
 import { Icon, ModuleIcon } from './components/Icon'
 import { Explorer, type FileAction } from './components/Explorer'
@@ -601,25 +603,35 @@ function Workspace({ client, account, onLogout }: {
     )
   }, [events, runState, setNodes])
 
+  const submitting = useRef(new Set<number>())
   const startRun = useCallback(async (manual = true) => {
     const warning = conflicts.values().next().value
     if (warning) return pushToast(warning, 'error')
     setHistoryOpen(false)
-    const saved = await save(true)
-    if (!saved) return
-    update(item => ({ ...item, saving: true }))
+    if (submitting.current.has(tab.key)) return
+    submitting.current.add(tab.key)
     try {
+      const saved = await save(true)
+      if (!saved) return
+      update(item => ({ ...item, saving: true }))
       const global = manual && acceptsKeys && (needsGateway(tab) ||
         (gateway.key && tab.nodes.some(n => n.data.module.ref.startsWith('kemo.builtin.kemo-gateway/'))))
       const credentials = manual && acceptsKeys && (global || tab.gatewayKeys.size)
         ? { revision: saved.revision, gateway_keys: Object.fromEntries(tab.gatewayKeys),
           gateway: global ? gateway.connection() : undefined } : undefined
-      const created = await client.createRun(saved.id, credentials)
+      const key = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
+      const submit = () => client.createRun(saved.id, credentials ?? { revision: saved.revision }, key)
+      const created = await submit().catch(error => {
+        // 仅对传输故障重试一次，保存版本、请求体和提交身份保持不变。
+        if (!(error instanceof TypeError)) throw error
+        return submit()
+      })
       update(item => watchRun(item, { run_id: created.run_id, state: 'created' }))
     } catch (error) {
       const message = error instanceof ApiError ? error.message : (error as Error).message
-      pushToast(`运行失败：${message}`, 'error')
+      pushToast(error instanceof TypeError ? '提交结果未知，请先检查运行历史，不要重复提交' : `运行失败：${message}`, 'error')
     } finally {
+      submitting.current.delete(tab.key)
       update(item => ({ ...item, saving: false }))
     }
   }, [client, acceptsKeys, tab, conflicts, gateway.key, gateway.connection, pushToast, save, update])
@@ -1182,7 +1194,7 @@ function Workspace({ client, account, onLogout }: {
       className={`app${sideOpen ? '' : ' side-hidden'}${inspectorOpen && !preview ? '' : ' inspector-hidden'}${preview ? ' previewing' : ''}`}>
       {tabs.map(item => item.runId && <RunMonitor key={item.key + ':' + item.runId} tab={item} client={client} updateTab={updateTab} notify={pushToast} refreshAttention={refreshAttention} />)}
       <header className="header">
-        <div className="brand" title={`KEMO-FLOW-HEAVY v${snapshot?.framework_version ?? '0.1.0'} · phase ${health?.phase ?? '—'}`}>
+        <div className="brand" title={`KEMO-FLOW-HEAVY v${snapshot?.framework_version ?? projectVersion} · phase ${health?.phase ?? '—'}`}>
           <img src="/kemo-flow-heavy.ico" alt="" width="27" height="27" />
           <span className="brand-mark">Kemo <strong>Flow</strong></span><span className="brand-edition">Heavy</span>
         </div>
@@ -1367,7 +1379,7 @@ function Workspace({ client, account, onLogout }: {
         <span>{saving ? '保存中…' : tab.dirty ? '未保存' : workflow ? '已保存' : '就绪'}</span>
         </>}
       </footer>
-      {settings && <Settings preferences={preferences} initial={settings}
+      {settings && <Settings status={<HostStatus client={client} />} preferences={preferences} initial={settings}
         account={account} logout={async () => {
           if (tabs.some(item => item.dirty || item.saving) && !window.confirm('退出会丢弃未保存的修改。后台任务不会停止，确认退出？')) return
           try { await onLogout() } catch { window.alert('退出失败，请检查连接后重试') }

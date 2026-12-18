@@ -1,6 +1,6 @@
 # KEMO-FLOW-HEAVY 桌面版与安装器
 
-> 适用版本：KEMO-FLOW-HEAVY 0.1.0（Tauri 2 + WebView2）
+> 适用版本：KEMO-FLOW-HEAVY 0.2.0（Tauri 2 + WebView2）
 > 本文覆盖：安装包构建、安装/卸载、便携版、数据目录、故障排查与发布注意事项。
 
 ## 1. 形态说明
@@ -43,19 +43,19 @@ pwsh -File tools/build-desktop.ps1
 
 ```text
 target/deliveries/
-  kemo-flow-heavy-0.1.0-windows-x64-setup.exe
-  kemo-flow-heavy-0.1.0-windows-x64-portable.zip
+  kemo-flow-heavy-0.2.0-windows-x64-setup.exe
+  kemo-flow-heavy-0.2.0-windows-x64-portable.zip
 ```
 
 安装包和完整便携包包含 Studio、内置注册包、契约、私有 Node 和许可证、可选智能体安装入口，以及构建工具链需要时的 WebView2Loader.dll。不要单独分发未打包的 `kemo-desktop.exe`。详见[发行版使用说明](KEMO-DISTRIBUTION.md)。
 
 ## 4. 安装 / 卸载
 
-- 双击 `kemo-flow-heavy-0.1.0-windows-x64-setup.exe`，按向导安装。
+- 双击 `kemo-flow-heavy-0.2.0-windows-x64-setup.exe`，按向导安装。
 - 默认 **当前用户安装**（无需管理员），安装目录为 `%LOCALAPPDATA%\KEMO-FLOW-HEAVY`；交互式向导不提供目录选择，创建开始菜单快捷方式。
 - 安装语言：简体中文 / English（默认跟随系统）。
 - 卸载：Windows「设置 → 应用」或安装目录 `uninstall.exe`。
-- 静默安装（CI/冒烟用）：`kemo-flow-heavy-0.1.0-windows-x64-setup.exe /S /D=D:\KemoFlowHeavy`（未指定 `/D` 时落到默认目录；NSIS 会记住上次安装目录，覆盖安装默认沿用，干净系统为 `%LOCALAPPDATA%\KEMO-FLOW-HEAVY`）
+- 静默安装（CI/冒烟用）：`kemo-flow-heavy-0.2.0-windows-x64-setup.exe /S /D=D:\KemoFlowHeavy`（未指定 `/D` 时落到默认目录；NSIS 会记住上次安装目录，覆盖安装默认沿用，干净系统为 `%LOCALAPPDATA%\KEMO-FLOW-HEAVY`）
 
 > 安装包未做代码签名，首次运行可能触发 SmartScreen 提示；正式分发应签名（见 §7）。
 
@@ -103,9 +103,9 @@ only = false
 
 ## 7. 发布与安全注意事项
 
-普通推送到 `main`、向 `main` 提交 PR 或手动运行 Distribution 时只构建、验收和上传 Actions 产物。推送已有的版本标签（如 `v0.1.0`）会重新测试和打包，并在校验通过后请求创建 **Release 草稿**，不会自动公开。标签必须匹配根 `package.json`、两个 Cargo 清单和 Tauri 配置的版本。发布前先同步锁文件，确认仓库允许 Actions 创建草稿。
+普通推送到 `main`、向 `main` 提交 PR 或手动运行 Distribution 时只构建、验收和上传 Actions 产物。推送已有的版本标签（如 `v0.2.0`）会重新测试和打包，并在校验通过后请求创建 **Release 草稿**，不会自动公开。以 [version.json](../version.json) 为发行版本基准；标签、工作区各 package.json、Rust workspace、桌面 Cargo 和 Tauri 配置必须对应同一版本。内置注册包与协议独立编号。发布前先同步锁文件，确认仓库允许 Actions 创建草稿。
 
-`v0.1.0` 已按此流程完成云端测试、Windows/Linux 打包、隔离验收和校验和生成，并由维护者检查附件后公开发布。正式下载入口为 [GitHub Releases v0.1.0](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.1.0)。
+在仓库根运行 `pnpm version:check` 检查版本一致性。用户下载入口为 [GitHub Releases](https://github.com/kesepain-KE/kemo-flow-heavy/releases)，以实际公开的版本为准。
 
 1. [发行工作流](../.github/workflows/tauri.yml)在 Windows 和 Linux x64 上制作发行物，运行隔离冒烟，再生成 `SHA256SUMS.txt`。每次应得到安装版、便携版、两个服务器包和一个校验文件。
 2. 标签构建还必须等[完整测试工作流](../.github/workflows/ci.yml)成功。只有最后一个草稿任务拥有内容写权限；它核对文件哈希，要求标签已存在，不自动创建或更改标签。
@@ -117,7 +117,7 @@ only = false
 - **权限面**：首次设置仅接受本地引导窗口的初始化命令，不提供通用 shell；其他业务能力通过注册包（`extensions/`）与宿主
   HTTP API 提供，与 Web 版一致。
 - **数据位置**：默认配置和数据保存在安装目录之外，卸载后保留。不要把自定义配置或数据目录设在安装目录内。
-- **升级**：0.1.0 尚未启用 Tauri 自动更新。先检查是否需要[迁移旧目录](#从旧版迁移)，再运行新版安装包。
+- **升级**：0.2.0 尚未启用 Tauri 自动更新。先检查是否需要[迁移旧目录](#从旧版迁移)，再运行新版安装包。
 - **WebView2 分发模式**：默认 `downloadBootstrapper`（安装时联网补齐运行时）；离线部署可改为
   `embedBootstrapper` 或 `offlineInstaller`（体积显著增大）。
 

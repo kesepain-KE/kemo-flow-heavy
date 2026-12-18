@@ -634,16 +634,24 @@ fn run_workflow(args: WorkflowArgs) -> Result<(), Box<dyn std::error::Error>> {
             &policy,
             config.gateway_key(),
         );
-        let mut sink = |envelope: Envelope| {
+        let sink = |envelope: &Envelope| {
             println!(
                 "event {}",
-                serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".into())
+                serde_json::to_string(envelope).unwrap_or_else(|_| "{}".into())
             );
         };
         let run_id = format!("run-cli-{}", uuid_like())
             .parse()
             .expect("run id 必须合法");
-        engine.run(run_id, &resolved, options, &mut sink).await
+        kemo_server::http::run_persisted(
+            &engine,
+            Arc::new(std::sync::Mutex::new(store)),
+            run_id,
+            &resolved,
+            options,
+            sink,
+        )
+        .await
     })?;
 
     println!(

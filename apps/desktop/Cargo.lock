@@ -1962,7 +1962,7 @@ dependencies = [
 
 [[package]]
 name = "kemo-contracts"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "semver",
  "serde",
@@ -1972,7 +1972,7 @@ dependencies = [
 
 [[package]]
 name = "kemo-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kemo-runtime",
  "kemo-server",
@@ -1987,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "kemo-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -2007,7 +2007,7 @@ dependencies = [
 
 [[package]]
 name = "kemo-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

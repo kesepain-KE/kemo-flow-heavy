@@ -31,7 +31,7 @@ export async function stopTree(child) {
   await exited
 }
 
-export async function startHost(data, { config, gateway, auth, runtime = '', restartPort = 0 } = {}) {
+export async function startHost(data, { config, gateway, auth, runtime = '', restartPort = 0, executable = exe } = {}) {
   fs.mkdirSync(data, { recursive: true })
   const env = testEnv()
   if (!config) {
@@ -51,7 +51,7 @@ export async function startHost(data, { config, gateway, auth, runtime = '', res
   await new Promise(resolve => probe.close(resolve))
   if (port === 8790 || port === 8791) throw new Error('拒绝使用工作台端口')
   const base = 'http://127.0.0.1:' + port
-  const child = spawn(exe, ['serve', '--config', config, '--repo-root', root, '--host', '127.0.0.1',
+  const child = spawn(executable, ['serve', '--config', config, '--repo-root', root, '--host', '127.0.0.1',
     '--data-dir', data, '--port', String(port)], {
     cwd: root, env, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'ignore', 'pipe'],
   })

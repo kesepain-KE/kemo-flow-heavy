@@ -107,6 +107,8 @@ try {
   const attempts = events
     .filter((event) => event.type === 'node.started' && event.node_id === 'upper')
     .map((event) => event.payload?.attempt)
+  const identities = events.filter(e => e.type === 'node.started' && e.node_id === 'upper').map(e => e.payload.operation_id)
+  check('回环三次派发使用独立操作身份', identities.every(Boolean) && new Set(identities).size === 3)
   const budget = events.find((event) => event.type === 'budget.exceeded')
 
   check('超过预算时运行失败', overBudget.detail.state === 'failed', overBudget.detail.state)

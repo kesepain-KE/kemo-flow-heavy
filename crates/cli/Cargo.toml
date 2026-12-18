@@ -1,6 +1,6 @@
 [package]
 name = "kemo-cli"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 description = "KEMO-FLOW-HEAVY 命令行入口"
 

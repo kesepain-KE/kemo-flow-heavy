@@ -2,7 +2,7 @@
 
 ## 选择发行物
 
-当前正式版本为 [v0.1.0](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.1.0)。在 GitHub 项目的 **Releases** 页按用途下载一份文件，不要下载自动生成的 Source code 归档来安装。每个版本提供 Windows 安装版、Windows 免安装版、Windows/Linux 服务器版和 `SHA256SUMS.txt`。
+本版发行物的文件名前缀为 `kemo-flow-heavy-0.2.0-`。从 [GitHub Releases](https://github.com/kesepain-KE/kemo-flow-heavy/releases) 选择已发布的版本，按用途下载一份文件，不要下载自动生成的 Source code 归档来安装。每个版本提供 Windows 安装版、Windows 免安装版、Windows/Linux 服务器版和 `SHA256SUMS.txt`。
 
 | 文件名末尾 | 用途 | 入口 |
 | --- | --- | --- |

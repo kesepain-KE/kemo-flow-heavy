@@ -36,7 +36,7 @@ extensions/builtin/text-tools/
   "id": "demo.echo-tools",
   "version": "0.1.0",
   "display": { "name": "示例工具", "description": "演示包" },
-  "compat": { "kemo": ">=0.1.0 <0.2.0" },
+  "compat": { "kemo": ">=0.2.0 <0.3.0" },
   "permissions": ["process.spawn"],
   "resources": { "cpu_millicores": 200, "memory_mb": 64, "network": false },
   "contributions": [

@@ -36,6 +36,11 @@ try {
   await page.goto(base)
   await observe(first, 'waiting_interaction')
   await page.waitForSelector('.interaction-actions .accent')
+  const approvalView = await page.$eval('.interaction-approve .interaction-field-label', el =>
+    ({ style: getComputedStyle(el).whiteSpace, body: el.textContent }))
+  assert.equal(approvalView.style, 'pre-wrap')
+  assert.match(approvalView.body, /SHA-256：([a-f0-9]{64})\n只交付一次：42/)
+  console.log('PASS 宿主实际提供的 Studio 展示审批摘要、完整正文并启用换行')
   await assert.rejects(startHost(data, { config: path.join(data, 'test.toml') }), /数据目录已被占用/)
   assert.equal((await c.api('runs/' + first)).state, 'waiting_interaction')
   await host.stop()
@@ -167,6 +172,7 @@ try {
   const incomplete = (await c.api('runs/' + damaged)).recovery
   assert.equal(incomplete.child_id, null)
   assert.match(incomplete.reason, /不完整/)
+  assert.equal((await c.api('runs/'+damaged+'/resume',{},409)).error.code,'checkpoint_invalid')
   assert.deepEqual((await c.api('runs/active')).runs, [])
   console.log('PASS 连续重启保留尝试序号，自动接续三次后停止；损坏的事件序列转人工核对')
 } finally {

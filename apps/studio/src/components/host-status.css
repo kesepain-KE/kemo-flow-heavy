@@ -1,0 +1,12 @@
+.host-status { padding: 14px 20px 20px; font-variant-numeric: tabular-nums; }
+.host-status header { display: flex; align-items: center; justify-content: space-between; }
+.host-status strong::before { content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: currentColor; }
+.host-status strong { color: var(--ok); }
+.host-status [data-ready=false], .host-status [data-warn=true] dd, .host-status details { color: var(--warn); }
+.host-status dl { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.host-status dl div { border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px; background: var(--canvas); }
+.host-status dt, .host-status footer, .host-status code { color: var(--muted); font-size: .92rem; }
+.host-status dd { margin: 5px 0 0; font-weight: 600; }
+.host-status details { margin-bottom: 12px; }
+.host-status code { display: block; overflow-wrap: anywhere; user-select: text; }
+.host-status [role=alert] { color: var(--err); }

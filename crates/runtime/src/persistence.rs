@@ -4,6 +4,7 @@
 //! 连接按调用方持有（每个 HTTP 请求/每个后台任务一个连接），SQLite WAL 允许多读者单写者。
 
 mod recovery;
+mod reliability;
 pub mod resources;
 pub mod timers;
 pub use recovery::Recovery;
@@ -257,6 +258,7 @@ impl Store {
                 ",
         )
         .map_err(RuntimeError::Store)?;
+        tx.execute_batch(reliability::SCHEMA)?;
         tx.commit()?;
         Ok(())
     }
@@ -544,18 +546,17 @@ impl Store {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        self.conn
+        let changed=self.conn
             .execute(
                 "INSERT INTO node_runs (run_id, node_id, execution_id, attempt, state, inputs_json, outputs_json, error_json, started_at, finished_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(run_id, node_id, attempt) DO UPDATE SET
-                    execution_id = excluded.execution_id,
                     state = excluded.state,
                     inputs_json = COALESCE(excluded.inputs_json, node_runs.inputs_json),
                     outputs_json = COALESCE(excluded.outputs_json, node_runs.outputs_json),
                     error_json = COALESCE(excluded.error_json, node_runs.error_json),
                     started_at = COALESCE(excluded.started_at, node_runs.started_at),
-                    finished_at = COALESCE(excluded.finished_at, node_runs.finished_at)",
+                    finished_at = COALESCE(excluded.finished_at, node_runs.finished_at) WHERE node_runs.execution_id=excluded.execution_id",
                 params![
                     record.run_id.as_str(),
                     record.node_id,
@@ -570,15 +571,30 @@ impl Store {
                 ],
             )
             .map_err(RuntimeError::Store)?;
+        if changed != 1 {
+            return Err(RuntimeError::Engine("同一尝试的执行身份冲突".into()));
+        }
         Ok(())
     }
 
+    pub fn update_execution(&self, event: &Envelope, state: NodeState) -> Result<()> {
+        let (Some(id), Some(ex)) = (&event.node_id, &event.execution_id) else {
+            return Ok(());
+        };
+        let finished = matches!(state, NodeState::Failed | NodeState::Cancelled);
+        self.conn.execute("UPDATE node_runs SET state=?4, error_json=COALESCE(?5,error_json), finished_at=COALESCE(?6,finished_at)
+            WHERE run_id=?1 AND node_id=?2 AND execution_id=?3",
+            params![event.run_id.as_str(),id.as_str(),ex.as_str(),state.as_str(),event.payload.get("error").map(Value::to_string),finished.then_some(&event.ts)])?;
+        Ok(())
+    }
+
+    /// 对外投影和恢复都只读最新尝试；旧尝试保留用于对账。
     pub fn node_runs(&self, run_id: &OpaqueId) -> Result<Vec<NodeRunRecord>> {
         let mut statement = self
             .conn
             .prepare(
                 "SELECT run_id, node_id, execution_id, attempt, state, inputs_json, outputs_json, error_json, started_at, finished_at
-                 FROM node_runs WHERE run_id = ?1 ORDER BY started_at, node_id, attempt",
+                 FROM node_runs n WHERE run_id = ?1 AND attempt=(SELECT MAX(x.attempt) FROM node_runs x WHERE x.run_id=n.run_id AND x.node_id=n.node_id) ORDER BY started_at, node_id, attempt",
             )
             .map_err(RuntimeError::Store)?;
         let rows = statement
@@ -743,12 +759,16 @@ impl Store {
     }
 
     pub fn events_since(&self, run_id: &str, since_seq: u64) -> Result<Vec<Envelope>> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT event_json FROM events WHERE run_id = ?1 AND seq > ?2 ORDER BY seq")
+        self.event_page(run_id, since_seq, -1)
+    }
+
+    pub fn event_page(&self, run_id: &str, since_seq: u64, limit: i64) -> Result<Vec<Envelope>> {
+        let mut statement = self.conn.prepare("SELECT event_json FROM events WHERE run_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3")
             .map_err(RuntimeError::Store)?;
         let rows = statement
-            .query_map(params![run_id, since_seq], |row| row.get::<_, String>(0))
+            .query_map(params![run_id, since_seq, limit], |row| {
+                row.get::<_, String>(0)
+            })
             .map_err(RuntimeError::Store)?;
         let mut events = Vec::new();
         for row in rows {
@@ -877,14 +897,17 @@ impl Store {
 
     /// 列出最近写入的资产元数据。
     pub fn asset_list(&self, limit: u32) -> Result<Vec<AssetRecord>> {
-        let limit = limit.clamp(1, 500) as i64;
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT asset_id, sha256, mime_type, file_name, size_bytes, source, created_at
+        self.read_assets(
+            "SELECT asset_id, sha256, mime_type, file_name, size_bytes, source, created_at
                  FROM assets ORDER BY created_at DESC LIMIT ?1",
-            )
-            .map_err(RuntimeError::Store)?;
+            limit.clamp(1, 500) as i64,
+        )
+    }
+    pub fn gc_page(&self, cursor: &str) -> Result<Vec<AssetRecord>> {
+        self.read_assets("SELECT asset_id,sha256,mime_type,file_name,size_bytes,source,created_at FROM assets WHERE asset_id>?1 ORDER BY asset_id LIMIT 128",cursor)
+    }
+    fn read_assets(&self, sql: &str, limit: impl rusqlite::ToSql) -> Result<Vec<AssetRecord>> {
+        let mut statement = self.conn.prepare(sql).map_err(RuntimeError::Store)?;
         let mut rows = statement
             .query(params![limit])
             .map_err(RuntimeError::Store)?;
@@ -934,6 +957,7 @@ impl Store {
             "SELECT 1 FROM runs WHERE snapshot_json LIKE ?1 LIMIT 1",
             "SELECT 1 FROM node_runs WHERE outputs_json LIKE ?1 LIMIT 1",
             "SELECT 1 FROM events WHERE event_json LIKE ?1 LIMIT 1",
+            "SELECT 1 FROM node_cache WHERE value_json LIKE ?1 LIMIT 1",
         ];
         for sql in queries {
             let mut statement = self.conn.prepare(sql).map_err(RuntimeError::Store)?;
@@ -1075,6 +1099,13 @@ mod tests {
         let nodes = store.node_runs(&run_id).unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].state, NodeState::Succeeded);
+        let mut conflicting = nodes[0].clone();
+        conflicting.execution_id = "unrelated".parse().unwrap();
+        assert!(store.upsert_node_run(&conflicting).is_err());
+        assert_eq!(
+            store.node_runs(&run_id).unwrap()[0].execution_id.as_str(),
+            "exec_1"
+        );
     }
 
     #[test]

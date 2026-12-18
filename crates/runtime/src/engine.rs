@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use kemo_contracts::data::DataValue;
 use kemo_contracts::events::{Envelope, EventType};
-use kemo_contracts::executor::{ControlOutput, EnvMap, ExecutionContext, LogLevel};
+use kemo_contracts::executor::{EnvMap, ExecutionContext, LogLevel};
 use kemo_contracts::ids::OpaqueId;
 
 use crate::cache::{compute_key, CachedNodeOutput, NodeCacheStore};
@@ -30,12 +30,14 @@ use crate::workflow::{
     resolve_with_options, ResolveOptions, ResolvedNode, ResolvedWorkflow, WorkflowDocument,
 };
 
-/// 顶层节点返回时同步持久化，不能等并发批次中其他节点（例如人工审批）结束。
-pub type CheckpointWriter = Arc<
-    dyn Fn(&str, &OpaqueId, &BTreeMap<String, Vec<DataValue>>) -> Result<(), RuntimeError>
-        + Send
-        + Sync,
->;
+mod identity;
+mod privacy;
+pub use identity::{requires_journal, Journal, Operation};
+
+mod authorization;
+mod commit;
+pub use commit::{reset_controls, EventWriter};
+use commit::{Completion, SharedEmitter};
 
 /// 运行选项。
 #[derive(Clone)]
@@ -59,7 +61,8 @@ pub struct RunOptions {
     pub retry_backoff_max_ms: u64,
     /// 检查点恢复种子：已完成节点的输出、跳过集合、重跑计数与控制门状态。
     pub resume: Option<ResumeSeed>,
-    pub checkpoint: Option<CheckpointWriter>,
+    pub writer: Option<EventWriter>,
+    pub journal: Option<Journal>,
     /// 独占模式下宿主注入的官方网关环境（仅对官方 gateway-executor 生效）。
     pub gateway_env: Option<EnvMap>,
     /// 独占模式下宿主注入的官方网关密钥（仅对官方 gateway-executor 生效）。
@@ -72,6 +75,7 @@ pub struct RunOptions {
 /// 本轮已完成的节点，只调度剩余节点，也不会为其重新发出事件。
 #[derive(Debug, Clone, Default)]
 pub struct ResumeSeed {
+    pub root: Option<String>,
     /// node_id -> (output_port -> values)。
     pub completed: BTreeMap<String, BTreeMap<String, Vec<DataValue>>>,
     /// 已跳过的节点 ID。
@@ -119,7 +123,8 @@ impl RunOptions {
             retry_backoff_base_ms: 100,
             retry_backoff_max_ms: 1000,
             resume: None,
-            checkpoint: None,
+            writer: None,
+            journal: None,
             gateway_env: None,
             gateway_secrets: None,
         }
@@ -145,50 +150,6 @@ pub struct RunReport {
     pub duration_ms: u64,
     pub node_reports: Vec<NodeReport>,
     pub outputs: BTreeMap<String, BTreeMap<String, Vec<DataValue>>>,
-}
-
-/// 共享事件发射器（维护 run 内单调 seq）。
-///
-/// 节点可并发执行，事件通过互斥锁串行写入同一个 sink；seq 用原子计数保证唯一。
-struct SharedEmitter<'a, S: FnMut(Envelope)> {
-    run_id: OpaqueId,
-    seq: AtomicU64,
-    sink: Mutex<&'a mut S>,
-}
-
-impl<'a, S: FnMut(Envelope)> SharedEmitter<'a, S> {
-    fn new(run_id: OpaqueId, seq: u64, sink: &'a mut S) -> Self {
-        Self {
-            run_id,
-            seq: AtomicU64::new(seq),
-            sink: Mutex::new(sink),
-        }
-    }
-
-    fn emit(
-        &self,
-        event_type: EventType,
-        node_id: Option<&str>,
-        execution_id: Option<&OpaqueId>,
-        payload: Value,
-    ) {
-        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let event_id = format!("evt_{}", seq)
-            .parse::<OpaqueId>()
-            .expect("事件 ID 必须合法");
-        let mut envelope = Envelope::new(
-            self.run_id.clone(),
-            seq,
-            event_id,
-            now_rfc3339(),
-            event_type,
-            payload,
-        );
-        envelope.node_id = node_id.and_then(|value| value.parse::<OpaqueId>().ok());
-        envelope.execution_id = execution_id.cloned();
-        let mut sink = self.sink.lock().expect("事件 sink 锁不能中毒");
-        (**sink)(envelope);
-    }
 }
 
 /// 节点在当前调度轮次中的状态。
@@ -251,10 +212,15 @@ impl Engine {
         S: FnMut(Envelope) + Send,
     {
         let started = Instant::now();
-        let emitter = Arc::new(SharedEmitter::new(run_id.clone(), options.start_seq, sink));
+        let emitter = Arc::new(SharedEmitter::new(run_id.clone(), &options, sink));
         let mut node_reports: Vec<NodeReport> = Vec::new();
         let mut outputs: BTreeMap<String, BTreeMap<String, Vec<DataValue>>> = BTreeMap::new();
-        let mut node_executions = 0u32;
+        let root = options
+            .resume
+            .as_ref()
+            .and_then(|seed| seed.root.clone())
+            .unwrap_or_else(|| run_id.to_string());
+
         // 每个节点的执行次数（含回环重跑），用于 node.started.attempt。
         let mut attempts: BTreeMap<String, u32> = BTreeMap::new();
         // 每条回环边已经发生的迭代次数（熔断预算按边独立计数）。
@@ -263,7 +229,11 @@ impl Engine {
         let mut activated_controls: BTreeSet<String> = BTreeSet::new();
         let mut skipped: BTreeSet<String> = BTreeSet::new();
         // 并发上限：工作流声明优先于宿主默认值（KEMO_MAX_PARALLEL）。
-        let max_parallel = workflow.max_parallel.unwrap_or(options.max_parallel).max(1);
+        let max_parallel = workflow
+            .max_parallel
+            .unwrap_or(options.max_parallel)
+            .min(options.max_parallel)
+            .max(1);
         // 检查点恢复：把父 run 已完成的状态当作本轮起点，只调度剩余节点。
         if let Some(seed) = options.resume.clone() {
             outputs.extend(seed.completed);
@@ -322,11 +292,13 @@ impl Engine {
                             None,
                             json!({ "from": "pending", "to": "skipped" }),
                         );
+                        let attempt = attempts.entry(node_id.clone()).or_default();
+                        *attempt += 1;
                         emitter.emit(
                             EventType::NodeSkipped,
                             Some(node_id),
-                            None,
-                            json!({ "reason": reason }),
+                            Some(&identity::execution()),
+                            json!({ "reason": reason,"attempt":attempt }),
                         );
                         node_reports.push(NodeReport {
                             node_id: node_id.clone(),
@@ -354,12 +326,18 @@ impl Engine {
 
             // 2) 取一批节点并发执行；先发出 ready/started 事件，再统一构造执行 future。
             let batch: Vec<String> = ready.into_iter().take(max_parallel).collect();
-            let mut metas: Vec<(String, OpaqueId, Instant, u32)> = Vec::with_capacity(batch.len());
+            let mut metas: Vec<(String, OpaqueId, Instant, u32, u32, String)> =
+                Vec::with_capacity(batch.len());
             for node_id in &batch {
-                node_executions += 1;
-                let execution_id = format!("ex_{}", node_executions)
-                    .parse::<OpaqueId>()
-                    .map_err(|_| RuntimeError::Engine("执行 ID 生成失败".to_string()))?;
+                let round = workflow
+                    .loop_edges
+                    .iter()
+                    .filter(|edge| edge.source_node == *node_id || edge.scope.contains(node_id))
+                    .fold(1u32, |n, edge| {
+                        n.saturating_add(*loop_iterations.get(&edge.edge_id).unwrap_or(&0))
+                    });
+                let operation = identity::operation(&root, node_id, round);
+                let execution_id = identity::execution();
                 emitter.emit(
                     EventType::NodeStateChanged,
                     Some(node_id),
@@ -375,13 +353,20 @@ impl Engine {
                     EventType::NodeStarted,
                     Some(node_id),
                     Some(&execution_id),
-                    json!({ "attempt": attempt }),
+                    json!({ "attempt": attempt, "operation_id": operation,"round":round }),
                 );
-                metas.push((node_id.clone(), execution_id, Instant::now(), attempt));
+                metas.push((
+                    node_id.clone(),
+                    execution_id,
+                    Instant::now(),
+                    round,
+                    attempt,
+                    operation,
+                ));
             }
 
             let mut futures = Vec::with_capacity(metas.len());
-            for (node_id, execution_id, _, attempt) in &metas {
+            for (node_id, execution_id, _, round, attempt, operation) in &metas {
                 let Some(resolved_node) = workflow.nodes.get(node_id) else {
                     return Err(RuntimeError::Engine(format!(
                         "拓扑中的节点 {node_id} 不存在"
@@ -394,11 +379,14 @@ impl Engine {
                     node_id,
                     resolved_node,
                     execution_id,
+                    operation,
                     inputs,
                     config_inputs,
                     &options,
                     Arc::clone(&emitter),
                     *attempt,
+                    workflow,
+                    *round,
                     0,
                 ));
             }
@@ -407,27 +395,17 @@ impl Engine {
 
             // 3) 按 batch 顺序处理结果，保证事件顺序稳定。
             //    可重试失败在本节点内按 max_retries 指数退避重试，不阻塞同批其他节点。
-            for ((node_id, mut execution_id, node_started, attempt), outcome) in
+            for ((node_id, mut execution_id, node_started, round, attempt, operation), outcome) in
                 metas.into_iter().zip(results)
             {
                 let mut attempt = attempt;
+                let first_attempt = attempt;
                 let mut outcome = outcome;
                 'outcome: loop {
                     match &outcome {
-                        Ok((node_outputs, control, duration_ms)) => {
-                            emitter.emit(
-                                EventType::NodeStateChanged,
-                                Some(node_id.as_str()),
-                                Some(&execution_id),
-                                json!({ "from": "running", "to": "succeeded" }),
-                            );
-                            emitter.emit(
-                                EventType::NodeSucceeded,
-                                Some(node_id.as_str()),
-                                Some(&execution_id),
-                                json!({ "duration_ms": *duration_ms }),
-                            );
-                            if let Some(control) = control.clone() {
+                        Ok(result) => {
+                            let node_outputs = &result.value.outputs;
+                            if let Some(control) = &result.value.control {
                                 let signal = control.signal.as_str().to_string();
                                 let route = control
                                     .payload
@@ -451,19 +429,6 @@ impl Engine {
                                         *counter += 1;
                                         *counter
                                     };
-                                    let mut signal_payload = json!({
-                                        "signal": signal,
-                                        "from_node_id": node_id,
-                                    });
-                                    if let Some(route) = &route {
-                                        signal_payload["route"] = Value::String(route.clone());
-                                    }
-                                    emitter.emit(
-                                        EventType::ControlSignal,
-                                        Some(node_id.as_str()),
-                                        Some(&execution_id),
-                                        signal_payload,
-                                    );
                                     if iteration > loop_edge.max_iterations {
                                         let message = format!(
                                             "回环 {} 已执行 {} 次，超过上限 {}",
@@ -476,6 +441,12 @@ impl Engine {
                                             "message": message,
                                             "retryable": false,
                                         });
+                                        emitter.emit(
+                                            EventType::NodeFailed,
+                                            Some(&node_id),
+                                            Some(&execution_id),
+                                            json!({"error":error}),
+                                        );
                                         emitter.emit(
                                             EventType::BudgetExceeded,
                                             None,
@@ -513,43 +484,33 @@ impl Engine {
                                             outputs,
                                         });
                                     }
-                                    emitter.emit(
-                                        EventType::LoopIteration,
-                                        Some(node_id.as_str()),
-                                        Some(&execution_id),
-                                        json!({
+                                    emitter.complete(
+                                        &node_id,
+                                        &execution_id,
+                                        attempt,
+                                        result,
+                                        Some(json!({
                                             "edge_id": loop_edge.edge_id,
                                             "iteration": iteration,
                                             "max_iterations": loop_edge.max_iterations,
                                             "scope": loop_edge.scope,
                                             "from_node_id": node_id,
                                             "to_node_id": loop_edge.target_node,
-                                        }),
-                                    );
+                                        })),
+                                    )?;
+                                    result.cache(self);
                                     // 重置作用域与源节点：下一批重新执行，形成受控的新一轮迭代。
-                                    let reset_nodes: BTreeSet<String> = loop_edge
-                                        .scope
-                                        .iter()
-                                        .cloned()
-                                        .chain(std::iter::once(node_id.clone()))
-                                        .collect();
+                                    let reset_nodes = reset_controls(
+                                        workflow,
+                                        &loop_edge,
+                                        &mut activated_controls,
+                                    );
                                     for id in &reset_nodes {
                                         outputs.remove(id);
                                         skipped.remove(id);
                                     }
                                     node_reports
                                         .retain(|report| !reset_nodes.contains(&report.node_id));
-                                    activated_controls.retain(|edge_id| {
-                                        !reset_nodes.iter().any(|source| {
-                                            workflow.control_outgoing.get(source).is_some_and(
-                                                |gates| {
-                                                    gates
-                                                        .iter()
-                                                        .any(|gate| &gate.edge_id == edge_id)
-                                                },
-                                            )
-                                        })
-                                    });
                                     // join_all 已经执行了同批的其他节点；先消费它们的结果，不能重复外部副作用。
                                     break 'outcome;
                                 }
@@ -571,19 +532,8 @@ impl Engine {
                                         activated_controls.insert(gate.edge_id.clone());
                                     }
                                 }
-                                let mut signal_payload = json!({
-                                    "signal": signal,
-                                    "from_node_id": node_id,
-                                });
-                                if let Some(route) = &route {
-                                    signal_payload["route"] = Value::String(route.clone());
-                                }
-                                emitter.emit(
-                                    EventType::ControlSignal,
-                                    Some(node_id.as_str()),
-                                    Some(&execution_id),
-                                    signal_payload,
-                                );
+                                emitter.complete(&node_id, &execution_id, attempt, result, None)?;
+                                result.cache(self);
                             }
                             outputs.insert(node_id.clone(), node_outputs.clone());
                             node_reports.push(NodeReport {
@@ -591,9 +541,9 @@ impl Engine {
                                 state: "succeeded".to_string(),
                                 outputs: node_outputs.clone(),
                                 error: None,
-                                duration_ms: *duration_ms,
+                                duration_ms: result.duration_ms,
                             });
-                            let _ = node_started;
+
                             break 'outcome;
                         }
                         Err((failure, cancelled)) => {
@@ -636,13 +586,8 @@ impl Engine {
                                     .get(&node_id)
                                     .map(|node| node.module.limits.max_retries.unwrap_or(0))
                                     .unwrap_or(0);
-                                if attempt <= max_retries {
-                                    node_executions += 1;
-                                    let next_execution_id = format!("ex_{}", node_executions)
-                                        .parse::<OpaqueId>()
-                                        .map_err(|_| {
-                                            RuntimeError::Engine("执行 ID 生成失败".to_string())
-                                        })?;
+                                if attempt - first_attempt < max_retries {
+                                    let next_execution_id = identity::execution();
                                     let delay_ms = options
                                         .retry_backoff_base_ms
                                         .saturating_mul(
@@ -681,7 +626,7 @@ impl Engine {
                                         }),
                                     );
                                     if delay_ms > 0 {
-                                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                        tokio::select! {_=tokio::time::sleep(Duration::from_millis(delay_ms))=>{},_=options.cancel.cancelled()=>continue 'schedule,}
                                     }
                                     attempt += 1;
                                     if let Some(counter) = attempts.get_mut(&node_id) {
@@ -697,7 +642,7 @@ impl Engine {
                                         EventType::NodeStarted,
                                         Some(node_id.as_str()),
                                         Some(&next_execution_id),
-                                        json!({ "attempt": attempt }),
+                                        json!({ "attempt": attempt, "operation_id": operation,"round":round }),
                                     );
                                     let Some(resolved_node) = workflow.nodes.get(&node_id) else {
                                         return Err(RuntimeError::Engine(format!(
@@ -713,11 +658,14 @@ impl Engine {
                                             &node_id,
                                             resolved_node,
                                             &next_execution_id,
+                                            &operation,
                                             inputs,
                                             config_inputs,
                                             &options,
                                             Arc::clone(&emitter),
                                             attempt,
+                                            workflow,
+                                            round,
                                             0,
                                         )
                                         .await;
@@ -955,23 +903,28 @@ impl Engine {
         node_id: &str,
         node: &ResolvedNode,
         execution_id: &OpaqueId,
+        operation: &str,
         inputs: BTreeMap<String, Vec<DataValue>>,
         config_inputs: BTreeMap<String, Value>,
         options: &RunOptions,
         emitter: Arc<SharedEmitter<'_, S>>,
         attempt: u32,
+        workflow: &ResolvedWorkflow,
+        round: u32,
         depth: u32,
-    ) -> Result<
-        (
-            BTreeMap<String, Vec<DataValue>>,
-            Option<kemo_contracts::executor::ControlOutput>,
-            u64,
-        ),
-        (ExecutorFailure, bool),
-    >
+    ) -> Result<Completion, (ExecutorFailure, bool)>
     where
         S: FnMut(Envelope) + Send,
     {
+        if options.cancel.is_cancelled() {
+            return Err((
+                ExecutorFailure::new(
+                    kemo_contracts::executor::ExecutorErrorCode::Cancelled,
+                    "运行已取消",
+                ),
+                true,
+            ));
+        }
         let outcome = if matches!(
             node.module
                 .implementation
@@ -984,9 +937,10 @@ impl Engine {
                 node_id,
                 node,
                 execution_id,
+                operation,
                 inputs,
                 options,
-                emitter,
+                emitter.clone(),
                 depth,
             )
             .await
@@ -996,710 +950,31 @@ impl Engine {
                 node_id,
                 node,
                 execution_id,
+                operation,
                 inputs,
                 config_inputs,
                 options,
-                emitter,
+                emitter.clone(),
                 attempt,
+                workflow,
+                round,
             )
             .await
         };
-        if let (Some(write), Ok((outputs, _, _))) = (&options.checkpoint, &outcome) {
-            write(node_id, execution_id, outputs).map_err(|error| {
-                (
-                    ExecutorFailure::new(
-                        kemo_contracts::executor::ExecutorErrorCode::InternalError,
-                        format!("无法保存节点检查点：{error}"),
-                    ),
-                    false,
-                )
-            })?;
+        // 数据节点无需等待同批审批；控制节点先由调度器核准预算和轮次。
+        if let Ok(result) = &outcome {
+            if result.value.control.is_none() {
+                emitter
+                    .complete(node_id, execution_id, attempt, result, None)
+                    .map_err(identity::failure)?;
+                result.cache(self);
+            }
         }
         outcome
     }
-
-    /// 单节点执行（普通执行器/脚本/智能体模块）；子工作流由 `execute_node` 分派。
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_leaf_node<S>(
-        &self,
-        run_id: &OpaqueId,
-        node_id: &str,
-        node: &ResolvedNode,
-        execution_id: &OpaqueId,
-        inputs: BTreeMap<String, Vec<DataValue>>,
-        config_inputs: BTreeMap<String, Value>,
-        options: &RunOptions,
-        emitter: Arc<SharedEmitter<'_, S>>,
-        attempt: u32,
-    ) -> Result<
-        (
-            BTreeMap<String, Vec<DataValue>>,
-            Option<kemo_contracts::executor::ControlOutput>,
-            u64,
-        ),
-        (ExecutorFailure, bool),
-    >
-    where
-        S: FnMut(Envelope) + Send,
-    {
-        let node_started = Instant::now();
-        let resolved = self
-            .registry
-            .resolve_configured_execution(&node.module.reference, &node.definition.config)
-            .map_err(|error| {
-                (
-                    ExecutorFailure::new(
-                        kemo_contracts::executor::ExecutorErrorCode::Unavailable,
-                        format!("模块执行计划解析失败：{error}"),
-                    ),
-                    false,
-                )
-            })?;
-
-        // 节点级缓存：命中则复用上次成功执行的输出 / 产物 / 控制信号，
-        // 不再启动执行器进程。键在“解析执行计划”之后计算，保证模块存在。
-        let cache_key = if node.module.cacheable && node.gateway_key.is_none() {
-            self.cache.as_ref().and_then(|_| {
-                self.registry.module(&node.module.reference).map(|entry| {
-                    compute_key(
-                        &node.module.reference.to_string(),
-                        entry.package_id.as_str(),
-                        entry.package_version.as_str(),
-                        &node.definition.config,
-                        &config_inputs,
-                        &inputs,
-                    )
-                })
-            })
-        } else {
-            None
-        };
-        if let (Some(cache), Some(key)) = (self.cache.as_ref(), cache_key.as_ref()) {
-            if let Some(hit) = cache.get(key) {
-                emitter.emit(
-                    EventType::NodeCacheHit,
-                    Some(node_id),
-                    Some(execution_id),
-                    json!({
-                        "cache_key": key,
-                        "module_ref": node.module.reference.to_string(),
-                    }),
-                );
-                for artifact in &hit.artifacts {
-                    emitter.emit(
-                        EventType::NodeArtifact,
-                        Some(node_id),
-                        Some(execution_id),
-                        artifact_payload(artifact),
-                    );
-                }
-                return Ok((hit.outputs, hit.control, 0));
-            }
-        }
-
-        let Some(executor_entry) = self.registry.executor(&resolved.executor) else {
-            return Err((
-                ExecutorFailure::new(
-                    kemo_contracts::executor::ExecutorErrorCode::Unavailable,
-                    format!("执行器 {} 未注册", resolved.executor),
-                ),
-                false,
-            ));
-        };
-
-        let run_dir = options.workspace_root.join(run_id.as_str());
-        let node_output_dir = run_dir.join("outputs").join(node_id);
-        let temp_dir = run_dir.join("temp");
-        std::fs::create_dir_all(&node_output_dir).map_err(|error| {
-            (
-                ExecutorFailure::new(
-                    kemo_contracts::executor::ExecutorErrorCode::InternalError,
-                    format!("创建工作目录失败：{error}"),
-                ),
-                false,
-            )
-        })?;
-        std::fs::create_dir_all(&temp_dir).map_err(|error| {
-            (
-                ExecutorFailure::new(
-                    kemo_contracts::executor::ExecutorErrorCode::InternalError,
-                    format!("创建临时目录失败：{error}"),
-                ),
-                false,
-            )
-        })?;
-
-        // 远程执行（transport=http）由 ExecutorManager 按 endpoint 派发，不经过本地进程解释器；
-        // 保留空 program/args 仅用于满足 ExecutionSpec 结构。
-        let (program, args) = if resolved.transport == "http" {
-            (PathBuf::new(), Vec::new())
-        } else {
-            match self
-                .executors
-                .interpreter_for(&executor_entry.meta.languages)
-            {
-                Some(interpreter) => {
-                    let mut args = vec![interpreter_entry_path(&resolved.executor_entry)];
-                    args.extend(resolved.args.clone());
-                    (interpreter, args)
-                }
-                None => (resolved.executor_entry.clone(), resolved.args.clone()),
-            }
-        };
-        let timeout = resolved
-            .timeout_seconds
-            .map(Duration::from_secs)
-            .or(options.node_timeout);
-        let official_gateway = crate::gateway_policy::official_executor_ref();
-        let timeout = if self.registry.policy.is_enforced() && resolved.executor == official_gateway
-        {
-            Some(
-                timeout
-                    .unwrap_or(self.registry.policy.exec_timeout)
-                    .min(self.registry.policy.exec_timeout),
-            )
-        } else {
-            timeout
-        };
-        let deadline_epoch_ms = timeout.map(|duration| {
-            (std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|value| value.as_millis() as u64)
-                .unwrap_or(0))
-                + duration.as_millis() as u64
-        });
-        // 独占模式下，宿主对官方 gateway-executor 注入固定网关地址与密钥；
-        // 节点/配置里的同名字段在注册包内被覆盖，避免工作流携带或改写网关凭据。
-        let (mut context_env, mut context_secrets) = (options.env.clone(), options.secrets.clone());
-        if resolved.executor == official_gateway {
-            if !self.registry.policy.is_enforced() {
-                if let Some(key) = &node.gateway_key {
-                    context_env
-                        .get_or_insert_with(Default::default)
-                        .insert("KEMO_RUN_GATEWAY_ORIGIN".into(), key.origin.clone());
-                    context_secrets
-                        .get_or_insert_with(Default::default)
-                        .insert("KEMO_GATEWAY_API_KEY".into(), key.api_key.clone());
-                }
-            }
-            if let Some(extra) = options.gateway_env.as_ref() {
-                context_env
-                    .get_or_insert_with(Default::default)
-                    .extend(extra.clone());
-            }
-            if let Some(extra) = options.gateway_secrets.as_ref() {
-                context_secrets
-                    .get_or_insert_with(Default::default)
-                    .extend(extra.clone());
-            }
-        }
-        // 本机进程只收到已连线文件的独立副本。远程执行器不接收本机路径。
-        let can_read = |id| {
-            self.registry
-                .require_permission(id, "workspace.read")
-                .is_ok()
-        };
-        let mut staged = if resolved.transport == "process"
-            && inputs
-                .values()
-                .flatten()
-                .any(|v| v.data_type == kemo_contracts::data::DataType::File)
-            && can_read(&executor_entry.package_id)
-            && can_read(&node.module.reference.package)
-        {
-            self.cas.stage_inputs(&inputs, &temp_dir).map_err(|error| {
-                (
-                    ExecutorFailure::new(
-                        kemo_contracts::executor::ExecutorErrorCode::InternalError,
-                        format!("文件输入准备失败：{error}"),
-                    ),
-                    false,
-                )
-            })?
-        } else {
-            Default::default()
-        };
-        let context = ExecutionContext {
-            workspace_path: run_dir.to_string_lossy().to_string(),
-            output_dir: node_output_dir.to_string_lossy().to_string(),
-            temp_dir: temp_dir.to_string_lossy().to_string(),
-            env: context_env,
-            secrets: context_secrets,
-            run_vars: None,
-            assets: (!staged.assets.is_empty()).then(|| std::mem::take(&mut staged.assets)),
-            limits: Some(self.executors.limits.clone()),
-            deadline_epoch_ms,
-        };
-
-        let spec = ExecutionSpec {
-            run_id: run_id.clone(),
-            node_id: node_id.parse::<OpaqueId>().map_err(|_| {
-                (
-                    ExecutorFailure::new(
-                        kemo_contracts::executor::ExecutorErrorCode::ProtocolError,
-                        format!("节点 ID 不合法：{node_id}"),
-                    ),
-                    false,
-                )
-            })?,
-            execution_id: execution_id.clone(),
-            attempt,
-            executor: resolved.executor.clone(),
-            expected_languages: executor_entry.meta.languages.clone(),
-            program,
-            binding_entry: resolved.binding_entry.clone(),
-            args,
-            working_dir: resolved.working_dir.clone(),
-            inputs,
-            outputs_contract: node.module.contract.outputs.clone(),
-            config: node.definition.config.clone(),
-            config_inputs,
-            context,
-            timeout,
-            cancel: options.cancel.clone(),
-            resident: resolved.resident,
-            transport: resolved.transport.clone(),
-            endpoint: resolved.endpoint.clone(),
-            interactions: options.interactions.clone(),
-        };
-
-        let node_id_string = node_id.to_string();
-        let execution_id_clone = execution_id.clone();
-        let mut on_event = |event: ExecutorEvent| match event {
-            ExecutorEvent::Log {
-                level,
-                message,
-                data,
-            } => {
-                let level: LogLevel = level;
-                emitter.emit(
-                    EventType::NodeLog,
-                    Some(&node_id_string),
-                    Some(&execution_id_clone),
-                    json!({
-                        "level": level.as_str(),
-                        "message": message,
-                        "channel": "executor",
-                        "data": data,
-                    }),
-                );
-            }
-            ExecutorEvent::Progress { percent, message } => {
-                emitter.emit(
-                    EventType::NodeProgress,
-                    Some(&node_id_string),
-                    Some(&execution_id_clone),
-                    json!({ "percent": percent, "message": message }),
-                );
-            }
-            ExecutorEvent::InteractionRequested {
-                interaction_id,
-                schema,
-                timeout_seconds,
-                default_decision,
-            } => {
-                emitter.emit(
-                    EventType::NodeStateChanged,
-                    Some(&node_id_string),
-                    Some(&execution_id_clone),
-                    json!({ "from": "running", "to": "waiting_interaction" }),
-                );
-                emitter.emit(
-                    EventType::RunStateChanged,
-                    None,
-                    None,
-                    json!({ "from": "running", "to": "waiting_interaction" }),
-                );
-                let mut payload = json!({
-                    "interaction_id": interaction_id,
-                    "schema": schema,
-                });
-                if let Some(timeout_seconds) = timeout_seconds {
-                    payload["timeout_seconds"] = json!(timeout_seconds);
-                }
-                if let Some(default_decision) = default_decision {
-                    payload["default_decision"] = default_decision;
-                }
-                emitter.emit(
-                    EventType::NodeInteractionRequested,
-                    Some(&node_id_string),
-                    Some(&execution_id_clone),
-                    payload,
-                );
-            }
-            ExecutorEvent::InteractionResolved {
-                interaction_id,
-                decision,
-            } => {
-                emitter.emit(
-                    EventType::NodeInteractionResolved,
-                    Some(&node_id_string),
-                    Some(&execution_id_clone),
-                    json!({ "interaction_id": interaction_id, "decision": decision }),
-                );
-                emitter.emit(
-                    EventType::NodeStateChanged,
-                    Some(&node_id_string),
-                    Some(&execution_id_clone),
-                    json!({ "from": "waiting_interaction", "to": "running" }),
-                );
-                emitter.emit(
-                    EventType::RunStateChanged,
-                    None,
-                    None,
-                    json!({ "from": "waiting_interaction", "to": "running" }),
-                );
-            }
-        };
-
-        // 模块级并发治理：同一模块引用（跨运行/跨分支）共享配额；许可随本函数结束归还。
-        let _governor_permit = match self.governor.as_ref() {
-            Some(governor) => governor.acquire(&node.module.reference).await,
-            None => None,
-        };
-
-        match self.executors.execute(spec, &mut on_event).await {
-            Ok(result) => {
-                let mut node_outputs = result.outputs;
-                let artifacts = self
-                    .cas
-                    .materialize_outputs(&node_output_dir, &mut node_outputs)
-                    .map_err(|error| {
-                        (
-                            ExecutorFailure::new(
-                                kemo_contracts::executor::ExecutorErrorCode::InternalError,
-                                format!("产物入库失败：{error}"),
-                            ),
-                            false,
-                        )
-                    })?;
-                for artifact in &artifacts {
-                    emitter.emit(
-                        EventType::NodeArtifact,
-                        Some(node_id),
-                        Some(execution_id),
-                        artifact_payload(artifact),
-                    );
-                }
-                // 成功执行后写入缓存；只缓存声明 cacheable 的模块。
-                if let (Some(cache), Some(key)) = (self.cache.as_ref(), cache_key.as_ref()) {
-                    if node.module.cacheable {
-                        cache.put(
-                            key,
-                            &CachedNodeOutput {
-                                outputs: node_outputs.clone(),
-                                artifacts: artifacts.clone(),
-                                control: result.control.clone(),
-                            },
-                        );
-                    }
-                }
-                Ok((
-                    node_outputs,
-                    result.control,
-                    node_started.elapsed().as_millis() as u64,
-                ))
-            }
-            Err(failure) => {
-                let cancelled =
-                    failure.code == kemo_contracts::executor::ExecutorErrorCode::Cancelled;
-                Err((failure, cancelled))
-            }
-        }
-    }
-
-    /// 子工作流节点：加载注册包内的工作流文档并顺序执行，完成外层端口与内层端口绑定。
-    ///
-    /// 约束（Phase 2）：内层仅支持纯数据工作流（不允许控制边/回环），版本按
-    /// `implementation.version` 锁定，嵌套深度与节点规模受 `max_depth`/`max_nodes` 限制。
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_subworkflow_node<S>(
-        &self,
-        run_id: &OpaqueId,
-        node_id: &str,
-        node: &ResolvedNode,
-        execution_id: &OpaqueId,
-        inputs: BTreeMap<String, Vec<DataValue>>,
-        options: &RunOptions,
-        emitter: Arc<SharedEmitter<'_, S>>,
-        depth: u32,
-    ) -> Result<
-        (BTreeMap<String, Vec<DataValue>>, Option<ControlOutput>, u64),
-        (ExecutorFailure, bool),
-    >
-    where
-        S: FnMut(Envelope) + Send,
-    {
-        let started = Instant::now();
-        let Some(implementation) = node.module.implementation.as_ref() else {
-            return Err(subworkflow_failure(format!(
-                "子工作流模块 {node_id} 缺少 implementation"
-            )));
-        };
-        let Some(workflow_path) = implementation.workflow.as_deref() else {
-            return Err(subworkflow_failure(format!(
-                "子工作流 {node_id} 缺少 workflow 声明"
-            )));
-        };
-        let Some(expected_version) = implementation.version.as_ref() else {
-            return Err(subworkflow_failure(format!(
-                "子工作流 {node_id} 缺少 version 声明"
-            )));
-        };
-        let expected_version = expected_version.to_string();
-        let max_depth = implementation.max_depth.unwrap_or(4).clamp(1, 8);
-        if depth >= max_depth {
-            return Err(subworkflow_failure(format!(
-                "子工作流 {node_id} 嵌套深度超过上限 {max_depth}"
-            )));
-        }
-        let relative = Path::new(workflow_path);
-        if relative.is_absolute()
-            || relative.components().any(|component| {
-                matches!(
-                    component,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                )
-            })
-        {
-            return Err(subworkflow_failure(format!(
-                "子工作流 {node_id} 的 workflow 路径必须是包内相对路径：{workflow_path}"
-            )));
-        }
-        let document_path = node.module.package_root.join(relative);
-        let raw = std::fs::read_to_string(&document_path).map_err(|error| {
-            subworkflow_failure(format!(
-                "读取子工作流 {node_id} 文档失败（{}）：{error}",
-                document_path.display()
-            ))
-        })?;
-        let document: WorkflowDocument = serde_json::from_str(&raw).map_err(|error| {
-            subworkflow_failure(format!("解析子工作流 {node_id} 文档失败：{error}"))
-        })?;
-        let declared_version = document
-            .metadata
-            .get("version")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        if declared_version.as_deref() != Some(expected_version.as_str()) {
-            return Err(subworkflow_failure(format!(
-                "子工作流 {node_id} 版本不匹配：注册声明 {expected_version}，文档声明 {declared_version:?}"
-            )));
-        }
-        let max_nodes = implementation.max_nodes.unwrap_or(200);
-        if (document.nodes.len() as u64) > max_nodes {
-            return Err(subworkflow_failure(format!(
-                "子工作流 {node_id} 节点数超过上限 {max_nodes}"
-            )));
-        }
-        let bindings = document
-            .metadata
-            .get("subworkflow")
-            .cloned()
-            .unwrap_or(Value::Null);
-        let input_bindings = bindings
-            .get("inputs")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let output_bindings = bindings
-            .get("outputs")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-
-        let resolved = resolve_with_options(
-            document,
-            &self.registry,
-            ResolveOptions {
-                allow_unbound_required_inputs: true,
-            },
-        )
-        .map_err(|error| subworkflow_failure(format!("子工作流 {node_id} 解析失败：{error}")))?;
-        if !resolved.control_incoming.is_empty() || !resolved.loop_edges.is_empty() {
-            return Err(subworkflow_failure(format!(
-                "子工作流 {node_id} 目前仅支持纯数据工作流（不允许控制边或回环）"
-            )));
-        }
-
-        // 输入绑定：外层端口 → 内层节点端口；内层目标端口不得已有数据入边。
-        let mut seeds: BTreeMap<String, BTreeMap<String, Vec<DataValue>>> = BTreeMap::new();
-        for port in &node.module.contract.inputs {
-            let Some(binding) = input_bindings.get(&port.id) else {
-                if port.required {
-                    return Err(subworkflow_failure(format!(
-                        "子工作流 {node_id} 缺少输入端口 {} 的绑定",
-                        port.id
-                    )));
-                }
-                continue;
-            };
-            let (inner_node_id, inner_port_id) = parse_binding(binding).map_err(|message| {
-                subworkflow_failure(format!(
-                    "子工作流输入绑定 {}.{} 无效：{message}",
-                    node_id, port.id
-                ))
-            })?;
-            let Some(inner_node) = resolved.nodes.get(&inner_node_id) else {
-                return Err(subworkflow_failure(format!(
-                    "子工作流输入绑定指向不存在的内层节点 {inner_node_id}"
-                )));
-            };
-            if inner_node.module.contract.input(&inner_port_id).is_none() {
-                return Err(subworkflow_failure(format!(
-                    "子工作流输入绑定指向不存在的内层端口 {inner_node_id}.{inner_port_id}"
-                )));
-            }
-            let has_incoming = resolved
-                .incoming
-                .get(&inner_node_id)
-                .map(|edges| edges.iter().any(|edge| edge.target_port == inner_port_id))
-                .unwrap_or(false);
-            if has_incoming {
-                return Err(subworkflow_failure(format!(
-                    "子工作流输入绑定 {inner_node_id}.{inner_port_id} 在内层工作流中已有数据入边"
-                )));
-            }
-            let values = inputs.get(&port.id).cloned().unwrap_or_default();
-            seeds
-                .entry(inner_node_id)
-                .or_default()
-                .entry(inner_port_id)
-                .or_default()
-                .extend(values);
-        }
-
-        // 输出绑定校验：每个外层输出端口必须有映射。
-        for port in &node.module.contract.outputs {
-            let Some(binding) = output_bindings.get(&port.id) else {
-                return Err(subworkflow_failure(format!(
-                    "子工作流 {node_id} 缺少输出端口 {} 的绑定",
-                    port.id
-                )));
-            };
-            let (inner_node_id, inner_port_id) = parse_binding(binding).map_err(|message| {
-                subworkflow_failure(format!(
-                    "子工作流输出绑定 {}.{} 无效：{message}",
-                    node_id, port.id
-                ))
-            })?;
-            let Some(inner_node) = resolved.nodes.get(&inner_node_id) else {
-                return Err(subworkflow_failure(format!(
-                    "子工作流输出绑定指向不存在的内层节点 {inner_node_id}"
-                )));
-            };
-            if inner_node.module.contract.output(&inner_port_id).is_none() {
-                return Err(subworkflow_failure(format!(
-                    "子工作流输出绑定指向不存在的内层端口 {inner_node_id}.{inner_port_id}"
-                )));
-            }
-        }
-
-        let mut completed: BTreeMap<String, BTreeMap<String, Vec<DataValue>>> = BTreeMap::new();
-        for inner_node_id in &resolved.order {
-            if options.cancel.is_cancelled() {
-                return Err((
-                    ExecutorFailure::new(
-                        kemo_contracts::executor::ExecutorErrorCode::Cancelled,
-                        "运行已取消",
-                    ),
-                    true,
-                ));
-            }
-            let Some(inner_node) = resolved.nodes.get(inner_node_id) else {
-                return Err(subworkflow_failure(format!(
-                    "子工作流 {node_id} 拓扑中的节点 {inner_node_id} 不存在"
-                )));
-            };
-            let mut inner_inputs = self.collect_inputs(inner_node_id, &resolved, &completed);
-            if let Some(extra) = seeds.get(inner_node_id) {
-                for (target_port, values) in extra {
-                    inner_inputs
-                        .entry(target_port.clone())
-                        .or_default()
-                        .extend(values.iter().cloned());
-                }
-            }
-            let prefixed_node_id = format!("{node_id}.{inner_node_id}");
-            let inner_execution_id: OpaqueId = format!("{execution_id}.{inner_node_id}")
-                .parse()
-                .map_err(|_| {
-                    subworkflow_failure(format!("子工作流节点标识过长：{inner_node_id}"))
-                })?;
-            let config_inputs = self.collect_config_inputs(inner_node_id, &resolved);
-            if matches!(
-                inner_node
-                    .module
-                    .implementation
-                    .as_ref()
-                    .map(|implementation| implementation.kind.as_str()),
-                Some("subworkflow")
-            ) {
-                return Err(subworkflow_failure(format!(
-                    "子工作流 {node_id} 内暂不支持嵌套子工作流节点 {inner_node_id}"
-                )));
-            }
-            let (inner_outputs, _control, _duration) = self
-                .execute_leaf_node(
-                    run_id,
-                    &prefixed_node_id,
-                    inner_node,
-                    &inner_execution_id,
-                    inner_inputs,
-                    config_inputs,
-                    options,
-                    Arc::clone(&emitter),
-                    0,
-                )
-                .await?;
-            completed.insert(inner_node_id.clone(), inner_outputs);
-        }
-
-        let mut outputs: BTreeMap<String, Vec<DataValue>> = BTreeMap::new();
-        for port in &node.module.contract.outputs {
-            let Some(binding) = output_bindings.get(&port.id) else {
-                continue;
-            };
-            let (inner_node_id, inner_port_id) = parse_binding(binding).map_err(|message| {
-                subworkflow_failure(format!(
-                    "子工作流输出绑定 {}.{} 无效：{message}",
-                    node_id, port.id
-                ))
-            })?;
-            let values = completed
-                .get(&inner_node_id)
-                .and_then(|ports| ports.get(&inner_port_id))
-                .cloned()
-                .unwrap_or_default();
-            outputs.insert(port.id.clone(), values);
-        }
-        Ok((outputs, None, started.elapsed().as_millis() as u64))
-    }
 }
-
-fn subworkflow_failure(message: String) -> (ExecutorFailure, bool) {
-    (
-        ExecutorFailure::new(
-            kemo_contracts::executor::ExecutorErrorCode::ContractViolation,
-            message,
-        ),
-        false,
-    )
-}
-
-/// 解析子工作流绑定：`{ "node": "...", "port": "..." }`。
-fn parse_binding(value: &Value) -> std::result::Result<(String, String), String> {
-    let Some(node) = value.get("node").and_then(Value::as_str) else {
-        return Err("缺少 node 字段".to_string());
-    };
-    let Some(port) = value.get("port").and_then(Value::as_str) else {
-        return Err("缺少 port 字段".to_string());
-    };
-    if node.is_empty() || port.is_empty() {
-        return Err("node/port 不能为空".to_string());
-    }
-    Ok((node.to_string(), port.to_string()))
-}
+mod dispatch;
+mod subgraph;
 
 /// 构造与 `Runtime Event Protocol` 对齐的 `node.artifact` 事件负载。
 ///

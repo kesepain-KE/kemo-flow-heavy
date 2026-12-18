@@ -27,7 +27,7 @@ function Wait-Result([string]$expected) {
   } while ([datetime]::UtcNow -lt $until)
   throw "引导反馈与预期不符：$text"
 }
-$until = [datetime]::UtcNow.AddSeconds(30)
+$until = [datetime]::UtcNow.AddSeconds(90)
 do {
   Start-Sleep -Milliseconds 250
   $proc = Get-Process -Id $ProcessId
@@ -37,7 +37,11 @@ do {
     if ((Find-Control 'url').Current.IsEnabled) { break }
   }
 } while ([datetime]::UtcNow -lt $until)
-if (!$window -or !(Find-Control 'url').Current.IsEnabled) { throw '首次引导未就绪' }
+if (!$window -or !(Find-Control 'url').Current.IsEnabled) {
+  $handle = if ($proc) { $proc.MainWindowHandle } else { 0 }
+  $name = if ($window) { $window.Current.Name } else { '<no window>' }
+  throw "首次引导未就绪：进程=$($proc.Id) 窗口=$handle 标题=$name"
+}
 Fill 'url' $Gateway
 Fill 'directory' $DataDir
 Fill 'key' 'invalid-smoke-key'

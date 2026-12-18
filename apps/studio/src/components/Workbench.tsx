@@ -124,10 +124,11 @@ export function usePreferences() {
   return { values, change, temporary }
 }
 
-export function Settings({ preferences, onClose, initial, gateway, openPage, openPanel, account, logout }: {
+export function Settings({ status, preferences, onClose, initial, gateway, openPage, openPanel, account, logout }: {
   account: string | null
   logout: () => Promise<void>
-  initial: 'general' | 'gateway' | 'keys'
+  status: ReactNode
+  initial: 'general' | 'gateway' | 'keys' | 'status'
   gateway: ReactNode
   openPage?: () => void
   openPanel?: () => void
@@ -148,9 +149,10 @@ export function Settings({ preferences, onClose, initial, gateway, openPage, ope
       <div className="settings-tabs">
         <button aria-pressed={section === 'general'} onClick={() => setSection('general')}><Icon name="appearance" />外观与画布</button>
         <button aria-pressed={section === 'gateway'} onClick={() => setSection('gateway')}><Icon name="network" />KEMO 网关</button>
+        <button data-section="status" aria-pressed={section === 'status'} onClick={() => setSection('status')}><Icon name="pulse" />系统状态</button>
         <button aria-pressed={section === 'keys'} onClick={() => setSection('keys')}><Icon name="keyboard" />快捷键与操作</button>
       </div>
-      {section === 'gateway' ? <div className="gateway-settings">{gateway}</div> : section === 'keys' ? shortcuts.map(([key, action]) => <div className="key-row" key={key}><span>{action}</span><kbd>{key}</kbd></div>) : <>
+      {section === 'status' ? status : section === 'gateway' ? <div className="gateway-settings">{gateway}</div> : section === 'keys' ? shortcuts.map(([key, action]) => <div className="key-row" key={key}><span>{action}</span><kbd>{key}</kbd></div>) : <>
         <label className="font-setting">
           字体大小
           <input type="range" min="12" max="18" step="1" aria-label="字体大小" value={values.fontSize}

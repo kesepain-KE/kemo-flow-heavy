@@ -65,6 +65,8 @@ interface RunOptions {
 }
 
 interface RequestOptions {
+  idempotencyKey?: string
+  signal?: AbortSignal
   body?: unknown
   method?: string
 }
@@ -72,7 +74,8 @@ interface RequestOptions {
 async function request<T>(base: string, path: string, options: RequestOptions, fetchImpl: typeof fetch): Promise<T> {
   const response = await fetchImpl(`${base}${path}`, {
     method: options.method ?? 'GET',
-    headers: { 'content-type': 'application/json' },
+    signal: options.signal,
+    headers: { 'content-type': 'application/json', ...(options.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : {}) },
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
   })
   const text = await response.text()
@@ -127,6 +130,19 @@ export class KemoClient {
 
   health() {
     return this.req<{ ok: boolean; product: string; framework: string; phase: number; runtime: string; native_export?: boolean }>('/health')
+  }
+
+  systemStatus(signal?: AbortSignal) {
+    return this.req<{
+      ready: boolean; maintenance: boolean; database_writable: boolean; directories_present: boolean
+      active: number; max_active: number; queued: number; max_queued: number; waiting: number
+      outcome_unknown: number; deferred: number; asset_bytes: number; quota_bytes: number
+      review: { run_id: string; operation_id: string; node_id: string; updated_at: string }[]
+    }>('/system/status', { signal })
+  }
+
+  maintenance(enabled: boolean) {
+    return this.req<{ maintenance: boolean }>('/system/maintenance', { method: 'POST', body: { enabled } })
   }
 
   async extensions(): Promise<ExtensionSnapshot> {
@@ -232,10 +248,10 @@ export class KemoClient {
     })
   }
 
-  createRun(workflowId: string, options?: RunOptions) {
+  createRun(workflowId: string, options?: RunOptions, idempotencyKey?: string) {
     return this.req<{ run_id: string; workflow_id: string; events_url: string; status: string }>(
       `/workflows/${encodeURIComponent(workflowId)}/runs`,
-      { method: 'POST', body: options ?? {} },
+      { method: 'POST', body: options ?? {}, idempotencyKey },
     )
   }
 
@@ -245,9 +261,10 @@ export class KemoClient {
    * 适合 CLI、脚本与外部系统集成；不依赖事件流轮询。返回节点状态与 `events_url`，
    * `waiting_interaction` 为 true 时运行仍挂起，可提交决策或取消。
    */
-  invokeWorkflow(workflowId: string, options: { timeoutMs?: number } = {}): Promise<WorkflowInvocation> {
+  invokeWorkflow(workflowId: string, options: { timeoutMs?: number; idempotencyKey?: string } = {}): Promise<WorkflowInvocation> {
     return this.req<WorkflowInvocation>(`/workflows/${encodeURIComponent(workflowId)}/invoke`, {
       method: 'POST',
+      idempotencyKey: options.idempotencyKey,
       body: { timeout_ms: options.timeoutMs },
     })
   }

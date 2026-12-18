@@ -11,8 +11,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$version = (Get-Content -LiteralPath (Join-Path $root 'version.json') -Raw | ConvertFrom-Json).version
 if ([string]::IsNullOrWhiteSpace($Installer)) {
-  $Installer = Join-Path $root "apps\desktop\target\release\bundle\nsis\KEMO-FLOW-HEAVY_0.1.0_x64-setup.exe"
+  $Installer = Join-Path $root "apps\desktop\target\release\bundle\nsis\KEMO-FLOW-HEAVY_${version}_x64-setup.exe"
 }
 $sandbox = Join-Path ([IO.Path]::GetTempPath()) ("kemo-smoke-" + [guid]::NewGuid().ToString("N"))
 $installDir = Join-Path $sandbox "KEMO-FLOW-HEAVY"
@@ -105,6 +106,7 @@ try {
   if (!$owner -or !(Test-Path -LiteralPath $database -PathType Leaf)) { throw "未使用指定端口或独立的默认数据目录" }
   Check "默认路径读取私有配置并创建数据库" ($owner.OwningProcess -eq $proc.Id)
   $health = Api GET "/api/health"
+  Check "宿主版本与 version.json 一致" ($health.framework -eq $version) ($health.framework)
   Check "产品标识为 KEMO-FLOW-HEAVY" ($health.product -eq "KEMO-FLOW-HEAVY") ($health.product)
 
   # 3. 注册包聚合（/api/extensions 的贡献列表是数组）

@@ -1,7 +1,7 @@
 {
   "name": "kemo-flow-heavy",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "KEMO-FLOW-HEAVY 工作流框架：Rust 内核 + TypeScript 前端与注册生态",
   "packageManager": "pnpm@11.17.0",
   "scripts": {
@@ -13,7 +13,8 @@
     "typecheck": "pnpm --filter @kemo/studio typecheck",
     "fmt:check": "cargo fmt --all -- --check",
     "clippy": "cargo clippy --workspace --all-targets -- -D warnings",
-    "check": "pnpm fmt:check && pnpm clippy && cargo test --workspace && pnpm typecheck && pnpm test:studio",
+    "version:check": "node tools/distribute.mjs check-version",
+    "check": "pnpm version:check && pnpm fmt:check && pnpm clippy && cargo test --workspace && pnpm typecheck && pnpm test:studio",
     "test:e2e": "node tools/e2e/run-all.mjs e2e",
     "test": "pnpm check && node tools/e2e/run-all.mjs offline",
     "test:studio": "node --test apps/studio/tests/editor.test.mjs tools/e2e/support/plan.test.mjs",

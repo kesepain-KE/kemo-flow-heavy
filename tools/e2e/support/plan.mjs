@@ -13,7 +13,7 @@ const profiles = {
   offline: name => offline.includes(name),
   contract: name => ['registry-ui.mjs', 'packages-demo.mjs', 'ui-bridge.mjs', 'agent-protocol.mjs'].includes(name),
   integration: name => !ui(name) && !agent(name) && !offline.includes(name),
-  recovery: name => /checkpoint|recovery|restart|retry|resident|scheduling/.test(name),
+  recovery: name => /host-boundaries|unknown-outcome|reliability|checkpoint|recovery|restart|retry|resident|scheduling/.test(name),
   ui: name => ui(name) && !agent(name),
   agent,
   e2e: name => !agent(name),
@@ -39,7 +39,7 @@ export function plan(args, env) {
   }
   const jobs = selected.filter(name => !skipped.includes(name)).map(name => ({
     name, browser: ui(name) || name === 'agents-ui.mjs',
-    mode: offline.includes(name) ? 'offline' : ['auth-ui.mjs', 'registry-ui.mjs', 'recovery.mjs', 'restart-ui.mjs', 'document-golden.mjs'].includes(name)
+    mode: offline.includes(name) ? 'offline' : ['checkpoint-loop.mjs', 'host-boundaries.mjs', 'unknown-outcome.mjs', 'auth-ui.mjs', 'registry-ui.mjs', 'recovery.mjs', 'restart-ui.mjs', 'document-golden.mjs'].includes(name)
       ? 'self' : name === exclusive ? 'enforced' : 'host',
   }))
   if (!jobs.length) throw new Error('没有匹配的测试套件：' + profile + ' ' + filter)
