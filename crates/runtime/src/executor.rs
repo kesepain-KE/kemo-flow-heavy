@@ -52,54 +52,21 @@ impl CancelFlag {
         self.0.load(Ordering::SeqCst)
     }
 
+    pub async fn cancelled(&self) {
+        while !self.is_cancelled() {
+            tokio::time::sleep(TICK_INTERVAL).await;
+        }
+    }
+
     pub fn reset(&self) {
         self.0.store(false, Ordering::SeqCst);
     }
 }
 
-/// 待应答交互表：执行器发出 interaction_request 后，宿主通过它把用户决策送回。
-///
-/// 以 interaction_id 为键，跨线程共享；服务层持有同一实例，HTTP 路由据此应答。
-#[derive(Debug, Clone, Default)]
-pub struct PendingInteractions {
-    inner: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
-}
-
-impl PendingInteractions {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 注册一个待应答交互；同一 interaction_id 已存在时返回 None。
-    pub fn register(&self, interaction_id: &str) -> Option<oneshot::Receiver<Value>> {
-        let (sender, receiver) = oneshot::channel();
-        let Ok(mut map) = self.inner.lock() else {
-            return None;
-        };
-        if map.contains_key(interaction_id) {
-            return None;
-        }
-        map.insert(interaction_id.to_string(), sender);
-        Some(receiver)
-    }
-
-    /// 应答一个待处理交互；不存在或已超时返回 false。
-    pub fn respond(&self, interaction_id: &str, decision: Value) -> bool {
-        let Ok(mut map) = self.inner.lock() else {
-            return false;
-        };
-        let Some(sender) = map.remove(interaction_id) else {
-            return false;
-        };
-        sender.send(decision).is_ok()
-    }
-
-    /// 当前待应答交互数量（诊断用）。
-    pub fn pending_count(&self) -> usize {
-        self.inner.lock().map(|map| map.len()).unwrap_or(0)
-    }
-}
-
+#[cfg(test)]
+mod deadline_tests;
+mod interactions;
+pub use interactions::PendingInteractions;
 /// 执行器返回的结构化失败。
 #[derive(Debug, Clone)]
 pub struct ExecutorFailure {
@@ -200,8 +167,8 @@ impl std::fmt::Debug for ExecutionSpec {
 struct ExecutorSession {
     child: Child,
     stdin: ChildStdin,
-    reader: BufReader<ChildStdout>,
-    stderr: Option<BufReader<ChildStderr>>,
+    reader: Lines<ChildStdout>,
+    stderr: Option<Lines<ChildStderr>>,
 }
 
 /// 常驻执行器池中的会话。
@@ -308,13 +275,26 @@ impl ExecutorManager {
     where
         F: FnMut(ExecutorEvent) + Send,
     {
-        if spec.transport == "http" {
-            return self.execute_http(spec, on_event).await;
-        }
-        if spec.resident {
-            self.execute_resident(spec, on_event).await
-        } else {
-            self.execute_once(spec, on_event).await
+        let cancel = spec.cancel.clone();
+        let timeout = spec
+            .timeout
+            .unwrap_or(self.default_timeout)
+            .min(Duration::from_secs(u32::MAX as u64));
+        let task = async {
+            if spec.transport == "http" {
+                self.execute_http(spec, on_event).await
+            } else if spec.resident {
+                self.execute_resident(spec, on_event).await
+            } else {
+                self.execute_once(spec, on_event).await
+            }
+        };
+        // 覆盖握手、交互和关闭；留给协议取消一个有界宽限期。
+        tokio::select! {
+            biased;
+            _=tokio::time::sleep(timeout)=>Err(ExecutorFailure::new(ExecutorErrorCode::Timeout,"执行器全程超时")),
+            _=async {cancel.cancelled().await;tokio::time::sleep(Duration::from_millis(950)).await;}=>Err(ExecutorFailure::new(ExecutorErrorCode::Cancelled,"运行已取消")),
+            result=task=>result,
         }
     }
 
@@ -567,8 +547,8 @@ impl ExecutorManager {
         let stdout = child.stdout.take().ok_or_else(|| {
             ExecutorFailure::new(ExecutorErrorCode::Crash, "执行器进程缺少 stdout")
         })?;
-        let mut stderr = child.stderr.take();
-        let mut reader = BufReader::new(stdout);
+        let mut stderr = child.stderr.take().map(Lines::new);
+        let mut reader = Lines::new(stdout);
 
         // 下发 hello_ack，随后等待执行器 hello。
         let ack = CoreToExecutor::HelloAck(HelloAck {
@@ -578,18 +558,20 @@ impl ExecutorManager {
         });
         send_line(&mut stdin, &ack).await?;
 
-        let line = read_line(&mut reader, self.max_line_bytes).await?;
-        let Some(line) = line else {
-            let mut diagnostic = String::new();
-            if let Some(mut stderr) = stderr.take() {
-                // 只收集已退出进程的剩余诊断，避免等待仍存活的子进程。
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(250),
-                    stderr.read_to_string(&mut diagnostic),
-                )
-                .await;
-                diagnostic.truncate(4000);
+        let mut diagnostic = String::new();
+        let line = loop {
+            tokio::select! {
+                reply=read_line(&mut reader,self.max_line_bytes)=>break reply?,
+                line=read_stderr_line(&mut stderr,self.max_line_bytes),if stderr.is_some()=>match line?{
+                    Some(msg)=>{
+                        diagnostic=msg.chars().take(4000).collect();
+                        on_event(stderr_log_event(msg));
+                    }
+                    None=>stderr=None,
+                }
             }
+        };
+        let Some(line) = line else {
             let status = child
                 .try_wait()
                 .ok()
@@ -661,7 +643,7 @@ impl ExecutorManager {
             child,
             stdin,
             reader,
-            stderr: stderr.map(BufReader::new),
+            stderr,
         })
     }
 
@@ -736,14 +718,9 @@ impl ExecutorManager {
                                         });
                                     }
                                     kemo_contracts::executor::ExecutorToCore::InteractionRequest(interaction) => {
-                                        let interaction_id = interaction.interaction_id.as_str().to_string();
-                                        let Some(mut response_rx) = spec.interactions.register(&interaction_id) else {
-                                            terminate(child).await;
-                                            return Err(ExecutorFailure::new(
-                                                ExecutorErrorCode::ProtocolError,
-                                                format!("交互 ID 重复：{interaction_id}"),
-                                            ));
-                                        };
+                                        let mut pending=spec.interactions.register(spec.run_id.as_str(),&spec.cancel)
+                                            .ok_or_else(||ExecutorFailure::new(ExecutorErrorCode::InteractionFailed,"交互表不可用"))?;
+                                        let interaction_id=pending.id.clone();
                                         on_event(ExecutorEvent::InteractionRequested {
                                             interaction_id: interaction_id.clone(),
                                             schema: interaction.schema.clone(),
@@ -752,14 +729,14 @@ impl ExecutorManager {
                                         });
                                         let wait_timeout = interaction
                                             .timeout_seconds
-                                            .map(Duration::from_secs)
+                                            .map(|v|Duration::from_secs(v.min(u32::MAX as u64)))
                                             .or(Some(Duration::from_secs(600)));
                                         let wait_deadline = wait_timeout
                                             .map(|duration| tokio::time::Instant::now() + duration);
                                         let decision = loop {
                                             tokio::select! {
                                                 biased;
-                                                response = &mut response_rx => {
+                                                response = &mut pending.receiver => {
                                                     break response.ok();
                                                 }
                                                 result = read_line(reader, self.max_line_bytes) => {
@@ -808,9 +785,9 @@ impl ExecutorManager {
                                                     }
                                                 }
                                                 line = read_stderr_line(stderr, self.max_line_bytes), if stderr.is_some() => {
-                                                    match line {
-                                                        Ok(Some(text)) => on_event(stderr_log_event(text)),
-                                                        _ => *stderr = None,
+                                                    match line? {
+                                                        Some(text) => on_event(stderr_log_event(text)),
+                                                        None => *stderr = None,
                                                     }
                                                 }
                                                 _ = ticker.tick() => {
@@ -847,19 +824,20 @@ impl ExecutorManager {
                                                 "交互应答通道已关闭",
                                             ));
                                         };
+                                        let decision=interactions::normalize(&interaction.schema,decision);
+                                        // 持久化应答失败会同步触发取消。不得先把授权发给执行器。
+                                        if spec.cancel.is_cancelled(){return Err(ExecutorFailure::new(ExecutorErrorCode::Cancelled,"交互已取消"));}
+                                        on_event(ExecutorEvent::InteractionResolved {interaction_id,decision:decision.clone()});
+                                        if spec.cancel.is_cancelled(){return Err(ExecutorFailure::new(ExecutorErrorCode::Cancelled,"应答未提交或运行已取消"));}
                                         send_line(
                                             stdin,
                                             &CoreToExecutor::InteractionResponse(InteractionResponse {
                                                 request_id: request_id.clone(),
                                                 interaction_id: interaction.interaction_id.clone(),
-                                                decision: decision.clone(),
+                                                decision,
                                             }),
                                         )
                                         .await?;
-                                        on_event(ExecutorEvent::InteractionResolved {
-                                            interaction_id,
-                                            decision,
-                                        });
                                     }
                                     kemo_contracts::executor::ExecutorToCore::Result(result) => {
                                         let outcome = validate_result(result, &spec.outputs_contract);
@@ -910,9 +888,9 @@ impl ExecutorManager {
                     }
                 }
                 line = read_stderr_line(stderr, self.max_line_bytes), if stderr.is_some() => {
-                    match line {
-                        Ok(Some(text)) => on_event(stderr_log_event(text)),
-                        _ => *stderr = None,
+                    match line? {
+                        Some(text) => on_event(stderr_log_event(text)),
+                        None => *stderr = None,
                     }
                 }
                 _ = ticker.tick() => {
@@ -1290,7 +1268,7 @@ fn parse_http_response(raw: &[u8]) -> std::result::Result<HttpExecutorResponse, 
 
 async fn cancel_session(
     stdin: &mut ChildStdin,
-    reader: &mut BufReader<ChildStdout>,
+    reader: &mut Lines<ChildStdout>,
     request_id: &OpaqueId,
     max_bytes: u64,
 ) {
@@ -1314,7 +1292,7 @@ async fn cancel_session(
 async fn graceful_shutdown(
     child: &mut Child,
     stdin: &mut ChildStdin,
-    reader: &mut BufReader<ChildStdout>,
+    reader: &mut Lines<ChildStdout>,
 ) -> Option<()> {
     let _ = send_line(
         stdin,
@@ -1355,57 +1333,8 @@ fn stderr_log_event(text: String) -> ExecutorEvent {
     }
 }
 
-async fn read_stderr_line(
-    reader: &mut Option<BufReader<ChildStderr>>,
-    max_bytes: u64,
-) -> std::io::Result<Option<String>> {
-    let Some(reader) = reader.as_mut() else {
-        return Ok(None);
-    };
-    let mut buffer = Vec::new();
-    let read = reader.read_until(b'\n', &mut buffer).await?;
-    if read == 0 {
-        return Ok(None);
-    }
-    if buffer.len() as u64 > max_bytes {
-        buffer.truncate(max_bytes.max(1) as usize);
-    }
-    let line = String::from_utf8_lossy(&buffer).trim_end().to_string();
-    if line.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(line))
-}
-
-async fn read_line(
-    reader: &mut BufReader<ChildStdout>,
-    max_bytes: u64,
-) -> std::result::Result<Option<String>, ExecutorFailure> {
-    let mut buffer = Vec::new();
-    let read = reader
-        .read_until(b'\n', &mut buffer)
-        .await
-        .map_err(|error| {
-            ExecutorFailure::new(
-                ExecutorErrorCode::ProtocolError,
-                format!("读取执行器输出失败：{error}"),
-            )
-        })?;
-    if read == 0 {
-        return Ok(None);
-    }
-    if buffer.len() as u64 > max_bytes {
-        return Err(ExecutorFailure::new(
-            ExecutorErrorCode::ProtocolError,
-            format!("执行器单行消息超过上限 {max_bytes} 字节"),
-        ));
-    }
-    let line = String::from_utf8_lossy(&buffer).trim_end().to_string();
-    if line.is_empty() {
-        return Ok(Some(String::new()));
-    }
-    Ok(Some(line))
-}
+mod lines;
+use lines::{read_line, read_stderr_line, Lines};
 
 async fn send_line<T: Serialize>(
     stdin: &mut ChildStdin,
@@ -1514,16 +1443,21 @@ mod interaction_tests {
     #[tokio::test]
     async fn pending_interactions_roundtrip() {
         let pending = PendingInteractions::new();
-        let receiver = pending.register("int_1").expect("register 必须成功");
+        let cancel = CancelFlag::new();
+        let mut ticket = pending.register("a", &cancel).unwrap();
         assert_eq!(pending.pending_count(), 1);
-        assert!(pending.register("int_1").is_none(), "重复注册必须被拒绝");
-        assert!(pending.respond("int_1", json!({ "approved": true })));
+        assert!(!pending.respond("b", &ticket.id, json!({})));
+        assert!(pending.respond("a", &ticket.id, json!({"approved":true})));
         assert_eq!(
-            receiver.await.expect("decision 必须送达"),
-            json!({ "approved": true })
+            (&mut ticket.receiver).await.unwrap(),
+            json!({"approved":true})
         );
+        assert!(!pending.respond("a", &ticket.id, json!({})));
+        let stale = pending.register("a", &cancel).unwrap();
+        cancel.cancel();
+        assert!(!pending.respond("a", &stale.id, json!({})));
+        drop(stale);
         assert_eq!(pending.pending_count(), 0);
-        assert!(!pending.respond("int_1", json!({})));
     }
 }
 

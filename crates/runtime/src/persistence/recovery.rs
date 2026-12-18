@@ -29,6 +29,7 @@ impl Store {
     /// 同一次事务中封存父运行、补齐事件，并登记待决恢复。二次断电不会丢失恢复意图。
     pub fn reconcile_runs(&self) -> Result<Vec<String>> {
         self.transaction(|| {
+            self.seal_operations(None)?;
             let mut query = self.conn.prepare(
                 "SELECT run_id,state FROM runs WHERE state IN ('created','running','waiting_interaction','paused','cancelling')"
             )?;
@@ -147,6 +148,10 @@ impl Store {
 
     // 调用者须与子运行、继承节点和 run.created 一起提交。
     pub fn link_recovery(&self, parent: &str, child: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO run_recovery(parent_id) VALUES(?1)",
+            [parent],
+        )?;
         let changed = self.conn.execute(
             "UPDATE run_recovery SET child_id=?2, reason=NULL WHERE parent_id=?1 AND child_id IS NULL",
             params![parent,child])?;

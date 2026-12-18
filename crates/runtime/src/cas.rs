@@ -157,11 +157,11 @@ impl ContentStore {
     /// 删除 CAS 实体；返回是否实际删除了文件。
     pub fn delete_blob(&self, sha256: &str) -> Result<bool> {
         let path = self.blob_path(sha256)?;
-        if !path.is_file() {
-            return Ok(false);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(RuntimeError::io(&path, err)),
         }
-        fs::remove_file(&path).map_err(|error| RuntimeError::io(&path, error))?;
-        Ok(true)
     }
 
     pub fn blob_exists(&self, sha256: &str) -> bool {
@@ -171,6 +171,29 @@ impl ContentStore {
     pub fn read_bytes(&self, sha256: &str) -> Result<Vec<u8>> {
         let path = self.blob_path(sha256)?;
         fs::read(&path).map_err(|error| RuntimeError::io(path, error))
+    }
+
+    /// 只校验时按块读取，避免在恢复大文件时分配整份内容。
+    pub fn verify_blob(&self, sha256: &str) -> Result<u64> {
+        let path = self.blob_path(sha256)?;
+        let mut file = fs::File::open(&path).map_err(|err| RuntimeError::io(&path, err))?;
+        let mut hasher = Sha256::new();
+        let mut bytes = [0u8; 32768];
+        let mut size = 0;
+        loop {
+            let n = file
+                .read(&mut bytes)
+                .map_err(|err| RuntimeError::io(&path, err))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&bytes[..n]);
+            size += n as u64;
+        }
+        if Self::digest_hex(hasher) != sha256 {
+            return Err(RuntimeError::Cas("资产摘要不匹配".into()));
+        }
+        Ok(size)
     }
 
     /// 读取文件并校验摘要（防篡改）。
