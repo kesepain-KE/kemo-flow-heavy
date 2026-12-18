@@ -741,6 +741,17 @@
         "executor": "kemo.builtin.text-tools/node-executor",
         "entry": "modules/approve.js"
       },
+      "ui": [{
+        "mount": "inspector",
+        "kind": "declarative",
+        "title": "审批用途",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "mode": { "type": "string", "title": "authorize 授权 / opinion 仅意见", "enum": ["authorize", "opinion"], "default": "authorize" }
+          }
+        }
+      }],
       "limits": {
         "timeout_seconds": 180,
         "max_output_bytes": 1048576
