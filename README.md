@@ -102,13 +102,13 @@
 
 ### 直接安装
 
-**v0.2.0 已正式发布。** 从 [GitHub Releases v0.2.0](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.2.0) 下载所需文件，并对照同版 `SHA256SUMS.txt` 校验。无需自行编译。Windows 安装器目前未签名，系统可能提示未知发布者。
+**v0.2.1 已正式发布。** 从 [GitHub Releases v0.2.1](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.2.1) 下载所需文件，并对照同版 `SHA256SUMS.txt` 校验。无需自行编译。Windows 安装器目前未签名，系统可能提示未知发布者。
 
-- [Windows x64 安装版](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.0/kemo-flow-heavy-0.2.0-windows-x64-setup.exe)
-- [Windows x64 免安装版](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.0/kemo-flow-heavy-0.2.0-windows-x64-portable.zip)
-- [Windows x64 服务器版](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.0/kemo-flow-heavy-0.2.0-server-windows-x64.zip)
-- [Linux x64 服务器版](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.0/kemo-flow-heavy-0.2.0-server-linux-x64.tar.gz)
-- [SHA256 校验文件](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.0/SHA256SUMS.txt)
+- [Windows x64 安装版](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.1/kemo-flow-heavy-0.2.1-windows-x64-setup.exe)
+- [Windows x64 免安装版](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.1/kemo-flow-heavy-0.2.1-windows-x64-portable.zip)
+- [Windows x64 服务器版](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.1/kemo-flow-heavy-0.2.1-server-windows-x64.zip)
+- [Linux x64 服务器版](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.1/kemo-flow-heavy-0.2.1-server-linux-x64.tar.gz)
+- [SHA256 校验文件](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.1/SHA256SUMS.txt)
 
 | 使用方式 | 启动入口 |
 |---|---|
@@ -162,7 +162,7 @@ Rust 宿主负责校验、调度和执行，用 SQLite 记录运行，用内容�
 
 ## 当前状态
 
-当前源码版本为 [0.2.1](version.json)，包含[便携版任务栏启动修复](docs/KEMO-DESKTOP.md#绑定已有便携部署)。已发布的安装包与校验文件见 [v0.2.0 Release](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.2.0)。
+当前源码版本为 [0.2.1](version.json)，包含[便携版任务栏启动修复](docs/KEMO-DESKTOP.md#绑定已有便携部署)。已发布的安装包与校验文件见 [v0.2.1 Release](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.2.1)。
 
 目前面向单用户、单宿主试用。工作台认证控制谁能进入，不提供多租户隔离。长时间运行与异机恢复仍待验收，尚未放行无人值守生产部署。升级前请先结束运行，备份配置、数据和外部组件。
 

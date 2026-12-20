@@ -102,13 +102,13 @@ Workflows, run history, and files live on the host machine. **Local-first does n
 
 ### Install a release
 
-**v0.2.0 is now available.** Download the files from [GitHub Releases v0.2.0](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.2.0) and verify them against its `SHA256SUMS.txt`. No compilation is required. The Windows installer is currently unsigned, so Windows may display an unknown publisher warning.
+**v0.2.1 is now available.** Download the files from [GitHub Releases v0.2.1](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.2.1) and verify them against its `SHA256SUMS.txt`. No compilation is required. The Windows installer is currently unsigned, so Windows may display an unknown publisher warning.
 
-- [Windows x64 installer](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.0/kemo-flow-heavy-0.2.0-windows-x64-setup.exe)
-- [Windows x64 portable](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.0/kemo-flow-heavy-0.2.0-windows-x64-portable.zip)
-- [Windows x64 server](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.0/kemo-flow-heavy-0.2.0-server-windows-x64.zip)
-- [Linux x64 server](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.0/kemo-flow-heavy-0.2.0-server-linux-x64.tar.gz)
-- [SHA256 checksums](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.0/SHA256SUMS.txt)
+- [Windows x64 installer](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.1/kemo-flow-heavy-0.2.1-windows-x64-setup.exe)
+- [Windows x64 portable](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.1/kemo-flow-heavy-0.2.1-windows-x64-portable.zip)
+- [Windows x64 server](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.1/kemo-flow-heavy-0.2.1-server-windows-x64.zip)
+- [Linux x64 server](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.1/kemo-flow-heavy-0.2.1-server-linux-x64.tar.gz)
+- [SHA256 checksums](https://github.com/kesepain-KE/kemo-flow-heavy/releases/download/v0.2.1/SHA256SUMS.txt)
 
 | Platform | How to start |
 |---|---|
@@ -162,7 +162,7 @@ The Rust host validates workflows, schedules nodes, and manages execution. SQLit
 
 ## Current status
 
-The source tree is at [0.2.1](version.json) and includes the portable taskbar launch fix. Published installers and checksums are available from the [v0.2.0 release](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.2.0).
+The source tree is at [0.2.1](version.json) and includes the portable taskbar launch fix. Published installers and checksums are available from the [v0.2.1 release](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.2.1).
 
 This version is intended for evaluation by one user on one host. Authentication controls access to a shared workspace; it does not isolate tenants. Extended runs and recovery on a different machine still need validation before unattended production use. Finish active runs and back up your configuration, data, and external modules before upgrading.
 
