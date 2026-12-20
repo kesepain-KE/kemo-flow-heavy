@@ -45,7 +45,7 @@ pub fn existing(app: &Path) -> Result<AppConfig, String> {
     let file = root.join("config/kemo.toml");
     let config = AppConfig::load_desktop_from(app, &file).map_err(|e| e.to_string())?;
     let data = root.join("data");
-    if config.sources["desktop.data_dir"] != ConfigSource::File || config.desktop.data_dir != data {
+    if config.sources["desktop.data_dir"] != ConfigSource::File || !same_path(&config.desktop.data_dir, &data) {
         return Err(format!(
             "请核对 {} 中既有部署的数据目录，应为 {}",
             file.display(),
@@ -67,9 +67,27 @@ pub fn existing(app: &Path) -> Result<AppConfig, String> {
     Ok(config)
 }
 
+#[cfg(windows)]
+fn same_path(left: &Path, right: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    // canonicalize 通过文件句柄取得最终路径，消除 Windows 路径大小写与短名差异。
+    let (Ok(left), Ok(right)) = (fs::canonicalize(left), fs::canonicalize(right)) else {
+        return false;
+    };
+    let left: Vec<u16> = left.as_os_str().encode_wide().collect();
+    let right: Vec<u16> = right.as_os_str().encode_wide().collect();
+    String::from_utf16_lossy(&left).to_lowercase() == String::from_utf16_lossy(&right).to_lowercase()
+}
+
+#[cfg(not(windows))]
+fn same_path(left: &Path, right: &Path) -> bool {
+    left == right
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn existing_profile_is_explicit_and_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
@@ -110,10 +128,34 @@ mod tests {
         assert!(profile.gateway.only);
         assert_eq!(profile.repo_root, app);
         assert_eq!(profile.server.static_dir, app.join("apps/studio/dist"));
+
+        #[cfg(windows)]
+        {
+            // CI 临时目录可能以不同大小写进入配置与进程环境；同一目录必须等价。
+            let upper = data.to_string_lossy().to_uppercase();
+            fs::write(
+                &file,
+                format!("[desktop]\ndata_dir='{}'\n[gateway]\nonly=true", upper),
+            )
+            .unwrap();
+            assert!(load(&app).is_ok());
+            fs::write(&file, "[desktop]\ndata_dir='other'\n[gateway]\nonly=true").unwrap();
+            assert!(load(&app).is_err());
+            assert!(!app.join("other").exists());
+            fs::write(
+                &file,
+                format!(
+                    "[desktop]\ndata_dir='{}'\n[gateway]\nonly=true",
+                    data.display()
+                ),
+            )
+            .unwrap();
+        }
+
         fs::write(&marker, "wrong").unwrap();
         assert!(load(&app).is_err());
         fs::write(&marker, root.to_str().unwrap()).unwrap();
-        fs::write(&file, "[desktop]\ndata_dir='other'").unwrap();
+        fs::write(&file, "[desktop]\ndata_dir='other'\n[gateway]\nonly=true").unwrap();
         assert!(load(&app).is_err());
         assert!(!app.join("other").exists());
     }
