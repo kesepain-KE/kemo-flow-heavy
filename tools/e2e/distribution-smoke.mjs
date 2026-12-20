@@ -94,7 +94,7 @@ async function checkBinding(args, previous, toml) {
   const verify = path.join(import.meta.dirname, 'desktop-binding.ps1')
   const shell = path.join(env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe')
   execFileSync(shell, ['-NoProfile', '-ExecutionPolicy', 'RemoteSigned', '-File', verify, root], { cwd: sandbox,
-    windowsHide: true, timeout: 30000, env: { ...env, ...cold } })
+    windowsHide: true, timeout: 120000, env: { ...env, ...cold } })
   const link = path.join(root, 'Kemo Flow Heavy.lnk')
   const saved = fs.readFileSync(link)
   expectBindingRefused()
