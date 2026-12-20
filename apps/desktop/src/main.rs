@@ -37,6 +37,10 @@ fn main() {
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--bind-existing")) {
         if let Err(message) = shortcut::bind_existing() {
+            // Release 使用 Windows GUI 子系统；绑定由脚本调用，需显式附着父控制台，
+            // 否则具体错误只写向不可见的 stderr，自动化与用户都只能看到退出码。
+            #[cfg(windows)]
+            attach_parent_console();
             eprintln!("{message}");
             std::process::exit(1);
         }
@@ -99,6 +103,18 @@ fn report_failure(message: &str) {
         unsafe {
             MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x10);
         }
+    }
+}
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    // SAFETY: 仅附着调用进程已有的父控制台；不读取或修改其他进程内存。
+    unsafe {
+        AttachConsole(u32::MAX);
     }
 }
 
