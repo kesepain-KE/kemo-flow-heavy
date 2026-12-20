@@ -1,6 +1,6 @@
 # KEMO-FLOW-HEAVY 桌面版与安装器
 
-> 适用版本：KEMO-FLOW-HEAVY 0.2.0（Tauri 2 + WebView2）
+> 适用版本：KEMO-FLOW-HEAVY 0.2.1（Tauri 2 + WebView2）
 > 本文覆盖：安装包构建、安装/卸载、便携版、数据目录、故障排查与发布注意事项。
 
 ## 1. 形态说明
@@ -43,19 +43,19 @@ pwsh -File tools/build-desktop.ps1
 
 ```text
 target/deliveries/
-  kemo-flow-heavy-0.2.0-windows-x64-setup.exe
-  kemo-flow-heavy-0.2.0-windows-x64-portable.zip
+  kemo-flow-heavy-0.2.1-windows-x64-setup.exe
+  kemo-flow-heavy-0.2.1-windows-x64-portable.zip
 ```
 
 安装包和完整便携包包含 Studio、内置注册包、契约、私有 Node 和许可证、可选智能体安装入口，以及构建工具链需要时的 WebView2Loader.dll。不要单独分发未打包的 `kemo-desktop.exe`。详见[发行版使用说明](KEMO-DISTRIBUTION.md)。
 
 ## 4. 安装 / 卸载
 
-- 双击 `kemo-flow-heavy-0.2.0-windows-x64-setup.exe`，按向导安装。
+- 双击 `kemo-flow-heavy-0.2.1-windows-x64-setup.exe`，按向导安装。
 - 默认 **当前用户安装**（无需管理员），安装目录为 `%LOCALAPPDATA%\KEMO-FLOW-HEAVY`；交互式向导不提供目录选择，创建开始菜单快捷方式。
 - 安装语言：简体中文 / English（默认跟随系统）。
 - 卸载：Windows「设置 → 应用」或安装目录 `uninstall.exe`。
-- 静默安装（CI/冒烟用）：`kemo-flow-heavy-0.2.0-windows-x64-setup.exe /S /D=D:\KemoFlowHeavy`（未指定 `/D` 时落到默认目录；NSIS 会记住上次安装目录，覆盖安装默认沿用，干净系统为 `%LOCALAPPDATA%\KEMO-FLOW-HEAVY`）
+- 静默安装（CI/冒烟用）：`kemo-flow-heavy-0.2.1-windows-x64-setup.exe /S /D=D:\KemoFlowHeavy`（未指定 `/D` 时落到默认目录；NSIS 会记住上次安装目录，覆盖安装默认沿用，干净系统为 `%LOCALAPPDATA%\KEMO-FLOW-HEAVY`）
 
 > 安装包未做代码签名，首次运行可能触发 SmartScreen 提示；正式分发应签名（见 §7）。
 
@@ -70,7 +70,7 @@ target/deliveries/
 
 ### 配置位置与首次启动
 
-- 调试版读取资源根下的 `config/kemo.toml`；安装版或 Release 版读取 `%LOCALAPPDATA%\KEMO-FLOW-HEAVY-App\config\kemo.toml`。不会从安装资源中查找备用私有配置。`KEMO_DESKTOP_CONFIG_DIR` 可指定包含 `kemo.toml` 的目录。
+- 调试版读取资源根下的 `config/kemo.toml`；安装版或未绑定的 Release 版读取 `%LOCALAPPDATA%\KEMO-FLOW-HEAVY-App\config\kemo.toml`。不会从安装资源中查找备用私有配置。`KEMO_DESKTOP_CONFIG_DIR` 可指定包含 `kemo.toml` 的目录。
 - `KEMO_REPO_ROOT` 指向资源根；`desktop.data_dir` 指定桌面数据目录，留空使用上表的用户目录，不继承 `server.data_dir`。相对路径按资源根解析；安装版建议用绝对路径。
 - 配置文件优先于环境变量。调试版与 Web 共用文件时，若模板保留了 `port = 8790`，两者会使用相同端口；注释该行即可分别使用默认端口。
 - 无现有配置且启动凭据尚未齐全时，安装版会先打开本地向导。向导在保存时重新测试网关，用随程序编译的信任锚验证官方包。密钥采用 Windows DPAPI 保护，绑定 Windows 账户和网关地址；配置中的 `KEMO_DESKTOP_KEY_*` 指向同目录的密文凭据，不是需要用户设置的变量。不要单独复制 TOML。已有配置和旧版迁移保护优先。
@@ -82,6 +82,15 @@ only = false
 ```
 
 修改后完全退出并重新启动。完整字段与诊断见[统一配置](KEMO-CONFIGURATION.md)。
+
+### 绑定已有便携部署
+
+从 0.2.1 起，**仅在接续已有独立部署时**使用此入口。首次使用、普通免安装版和 NSIS 安装版仍按上面的引导配置。不要在默认用户目录存在旧库时用绑定脚本代替迁移。
+
+1. 退出旧程序，备份配置、数据和快捷方式。将便携 ZIP 完整解压到部署根下的**新子目录**（如 `app-0.2.1`），保留旧程序。其父目录须已有 `config/kemo.toml` 和 `data/kemo.db`，且 TOML 的 `[desktop].data_dir` 指向该 `data` 绝对路径。使用原 Windows 账户和同目录的加密凭据。
+2. 在新子目录中执行 `.\bind-existing.ps1`，或在首次绑定命令末尾加 `-InstallShortcuts` 同时复制到当前用户桌面和开始菜单。如有同名快捷方式，先备份并移走，脚本不会覆盖。不要把该脚本当作日常启动器。
+3. 命令调用 `kemo-desktop.exe --bind-existing`，校验部署路径、配置、SQLite 文件头及启动条件，不运行工作流。成功后程序目录包含 `kemo.desktop-root` 和 `Kemo Flow Heavy.lnk`。快捷方式和固定窗口都直接启动 EXE，使用同一个应用 ID，不依赖工作目录或批处理变量。升级时先取消旧固定项，再从新窗口固定。
+4. 绑定后资源从 EXE 旁读取，配置和数据库从绑定根读取。标记不匹配、配置或数据库缺失会停止启动，不回退到其他实例。不要单独移动程序或复制旧标记。需要回退时退出新版，恢复备份的快捷方式并打开旧程序；不要覆盖数据。
 
 ### 从旧版迁移
 
@@ -103,7 +112,7 @@ only = false
 
 ## 7. 发布与安全注意事项
 
-普通推送到 `main`、向 `main` 提交 PR 或手动运行 Distribution 时只构建、验收和上传 Actions 产物。推送已有的版本标签（如 `v0.2.0`）会重新测试和打包，并在校验通过后请求创建 **Release 草稿**，不会自动公开。以 [version.json](../version.json) 为发行版本基准；标签、工作区各 package.json、Rust workspace、桌面 Cargo 和 Tauri 配置必须对应同一版本。内置注册包与协议独立编号。发布前先同步锁文件，确认仓库允许 Actions 创建草稿。
+普通推送到 `main`、向 `main` 提交 PR 或手动运行 Distribution 时只构建、验收和上传 Actions 产物。推送已有的版本标签（如 `v0.2.1`）会重新测试和打包，并在校验通过后请求创建 **Release 草稿**，不会自动公开。以 [version.json](../version.json) 为发行版本基准；标签、工作区各 package.json、Rust workspace、桌面 Cargo 和 Tauri 配置必须对应同一版本。内置注册包与协议独立编号。发布前先同步锁文件，确认仓库允许 Actions 创建草稿。
 
 在仓库根运行 `pnpm version:check` 检查版本一致性。`v0.2.0` 已完成云端测试、Windows/Linux 打包、隔离验收和校验和生成，并已正式公开。用户下载入口为 [GitHub Releases v0.2.0](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.2.0)。
 
@@ -117,7 +126,7 @@ only = false
 - **权限面**：首次设置仅接受本地引导窗口的初始化命令，不提供通用 shell；其他业务能力通过注册包（`extensions/`）与宿主
   HTTP API 提供，与 Web 版一致。
 - **数据位置**：默认配置和数据保存在安装目录之外，卸载后保留。不要把自定义配置或数据目录设在安装目录内。
-- **升级**：0.2.0 尚未启用 Tauri 自动更新。先检查是否需要[迁移旧目录](#从旧版迁移)，再运行新版安装包。
+- **升级**：0.2.1 尚未启用 Tauri 自动更新。先检查是否需要[迁移旧目录](#从旧版迁移)，再运行新版安装包。
 - **WebView2 分发模式**：默认 `downloadBootstrapper`（安装时联网补齐运行时）；离线部署可改为
   `embedBootstrapper` 或 `offlineInstaller`（体积显著增大）。
 

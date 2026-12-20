@@ -16,11 +16,12 @@ const [mode, source] = process.argv.slice(2)
 const win = process.platform === 'win32'
 const suffix = win ? '.exe' : ''
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'kemo clean-'))
-const root = mode === 'installed' ? path.resolve(source) : path.join(sandbox, 'Kemo Flow')
 const server = mode === 'server'
 const privateRoot = path.join(sandbox, 'KEMO-FLOW-HEAVY-App')
+const portable = mode === 'portable'
+const root = mode === 'installed' ? path.resolve(source) : path.join(portable ? privateRoot : sandbox, 'Kemo Flow')
 const config = path.join(privateRoot, 'config/kemo.toml')
-const data = path.join(sandbox, 'UserData')
+const data = portable ? path.join(privateRoot, 'data') : path.join(sandbox, 'UserData')
 const env = { HOME: sandbox, TEMP: sandbox, TMP: sandbox, USERPROFILE: sandbox, LOCALAPPDATA: sandbox,
   APPDATA: sandbox, PATH: win ? path.join(process.env.SystemRoot, 'System32') : '/nonexistent' }
 for (const k of ['SystemRoot', 'ComSpec', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'WINDIR', 'PROGRAMDATA']) {
@@ -74,18 +75,57 @@ async function ready() {
   await c.state(run_id, 'succeeded')
   assert.ok(fs.existsSync(path.join(data, 'kemo.db')))
   assert.ok(!log.includes(GATEWAY_KEY))
+  return run_id
+}
+
+function expectBindingRefused() {
+  assert.throws(() => execFileSync(path.join(root, 'kemo-desktop.exe'), ['--bind-existing'],
+    { cwd: sandbox, env, stdio: 'pipe', windowsHide: true, timeout: 10000 }), error => error.status === 1)
+}
+
+// 复用首次设置生成的测试凭据、配置和工作流。换一个带旧库的用户目录，模拟任务栏丢失启动脚本环境。
+async function checkBinding(args, previous, toml) {
+  const marker = path.join(root, 'kemo.desktop-root')
+  const other = path.join(sandbox, 'other')
+  const legacy = path.join(other, 'KEMO-FLOW-HEAVY/data/kemo.db')
+  fs.mkdirSync(path.dirname(legacy), { recursive: true })
+  fs.writeFileSync(legacy, 'legacy')
+  const cold = { ...args, LOCALAPPDATA: other }
+  const verify = path.join(import.meta.dirname, 'desktop-binding.ps1')
+  const shell = path.join(env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe')
+  execFileSync(shell, ['-NoProfile', '-ExecutionPolicy', 'RemoteSigned', '-File', verify, root], { cwd: sandbox,
+    windowsHide: true, timeout: 30000, env: { ...env, ...cold } })
+  const link = path.join(root, 'Kemo Flow Heavy.lnk')
+  const saved = fs.readFileSync(link)
+  expectBindingRefused()
+  assert.deepEqual(fs.readFileSync(link), saved)
+  assert.equal(fs.readFileSync(marker, 'utf8'), privateRoot)
+  await launch('kemo-desktop.exe', [], cold)
+  await ready()
+  await c.state(previous, 'succeeded')
+  assert.equal(fs.readFileSync(config, 'utf8'), toml)
+  assert.equal(fs.readFileSync(legacy, 'utf8'), 'legacy')
+  assert.ok(!fs.existsSync(path.join(other, 'KEMO-FLOW-HEAVY-App/data/kemo.db')))
+  console.log('PASS 便携版部署标记、快捷方式身份、无脚本冷启动及历史记录')
 }
 
 try {
   assert.ok(['installed', 'portable', 'server'].includes(mode))
   if (mode !== 'installed') {
-    fs.mkdirSync(root)
+    fs.mkdirSync(root, { recursive: true })
     execFileSync('tar', ['-xf', path.resolve(source), '-C', root])
   }
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'version.json'))).version, version)
   for (const rel of ['data-kemo', 'tools/agent-runtimes/node_modules', '.env', '.git']) assert.ok(!fs.existsSync(path.join(root, rel)))
   for (const rel of ['runtime/node' + suffix, 'runtime/Node-LICENSE.txt', 'tools/agent-runtimes/package-lock.json',
     'apps/studio/dist/index.html', 'extensions/builtin/kemo-gateway/kemo.manifest.json']) assert.ok(fs.statSync(path.join(root, rel)).isFile())
+  assert.equal(fs.existsSync(path.join(root, 'bind-existing.ps1')), portable)
+  assert.ok(!fs.existsSync(path.join(root, 'kemo.desktop-root')))
+  if (portable) {
+    expectBindingRefused()
+    for (const file of ['kemo.desktop-root', 'Kemo Flow Heavy.lnk']) assert.ok(!fs.existsSync(path.join(root, file)))
+    assert.ok(!fs.existsSync(path.join(data, 'kemo.db')))
+  }
   if (server) {
     assert.ok(fs.existsSync(path.join(root, win ? 'serve.cmd' : 'serve.sh')))
     await launch(win ? 'serve.cmd' : 'serve.sh', ['--data-dir', data, '--port', String(port)],
@@ -98,7 +138,7 @@ try {
     await promisify(execFile)('pwsh', ['-NoProfile', '-File', path.join(import.meta.dirname, 'desktop-setup-ui.ps1'),
       '-ProcessId', String(child.pid), '-Gateway', gatewayBase, '-DataDir', data, '-Config', config],
     { windowsHide: true, timeout: 85000 })
-    await ready()
+    const previous = await ready()
     const toml = fs.readFileSync(config, 'utf8')
     assert.match(toml, /only = true/)
     assert.ok(!toml.includes(GATEWAY_KEY))
@@ -109,6 +149,10 @@ try {
     await ready()
     assert.equal(fs.readFileSync(config, 'utf8'), toml)
     assert.ok(!fs.existsSync(path.join(root, 'data')))
+    if (portable) {
+      await stopTree(child)
+      await checkBinding(args, previous, toml)
+    }
   }
   console.log('PASS', mode, '独占模式、模拟网关、前端资源、私有 Node 与工作流', server ? '' : '首次引导、密文凭据与二次启动')
 } finally {

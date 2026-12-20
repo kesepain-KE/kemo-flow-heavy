@@ -35,13 +35,13 @@ Studio 静态资源与 API 同端口托管；未构建前端时只提供 API。
 ### GET /api/health
 
 ```json
-{ "ok": true, "product": "KEMO-FLOW-HEAVY", "framework": "0.2.0", "runtime": "rust", "phase": 2 }
+{ "ok": true, "product": "KEMO-FLOW-HEAVY", "framework": "0.2.1", "runtime": "rust", "phase": 2 }
 ```
 
 ### GET /api/contracts/versions
 
 ```json
-{ "framework": "0.2.0",
+{ "framework": "0.2.1",
   "contracts": {
     "manifest": "kemo.contracts/manifest/v1",
     "data": "kemo.contracts/data/v1",
@@ -60,7 +60,7 @@ Studio 静态资源与 API 同端口托管；未构建前端时只提供 API。
 
 ```json
 { "extensions": {
-    "framework_version": "0.2.0",
+    "framework_version": "0.2.1",
     "packages":  [ { "id": "...", "version": "...", "source": "builtin", "contributions": 5 } ],
     "modules":   [ { "ref": "pkg/module", "module_type": "script", "display": {...}, "contract": {...} } ],
     "executors": [ { "ref": "pkg/node-executor", "languages": ["javascript"], "transport": "process",

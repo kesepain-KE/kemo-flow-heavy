@@ -359,6 +359,13 @@ impl AppConfig {
             std::env::var(key).ok()
         })
     }
+    /// 绑定既有桌面实例。配置文件必须存在，不能降级为首次设置。
+    pub fn load_desktop_from(root: &Path, file: &Path) -> Result<Self, ConfigError> {
+        Self::load_with(root, Some(file), Overrides::default(), Some(false), |key| {
+            std::env::var(key).ok()
+        })
+    }
+
     fn load_with(
         root: &Path,
         file: Option<&Path>,
@@ -378,8 +385,9 @@ impl AppConfig {
         let local = local.unwrap_or_else(std::env::temp_dir);
         let user = local.join("KEMO-FLOW-HEAVY-App");
         let legacy = local.join("KEMO-FLOW-HEAVY");
-        let path = match desktop {
-            Some(dev) => {
+        let path = match (desktop, file) {
+            (Some(_), Some(path)) => root.join(path),
+            (Some(dev), None) => {
                 let dir = env("KEMO_DESKTOP_CONFIG_DIR")
                     .filter(|d| !d.trim().is_empty())
                     .map(|d| root.join(d))
@@ -392,7 +400,7 @@ impl AppConfig {
                     });
                 dir.join("kemo.toml")
             }
-            None => root.join(file.unwrap_or_else(|| Path::new("config/kemo.toml"))),
+            (None, file) => root.join(file.unwrap_or_else(|| Path::new("config/kemo.toml"))),
         };
         let table = match std::fs::read_to_string(&path) {
             Ok(raw) => raw

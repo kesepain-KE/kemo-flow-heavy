@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <a href="version.json"><img src="https://img.shields.io/badge/version-0.2.0-blue" alt="源码版本 0.2.0"></a>
+  <a href="version.json"><img src="https://img.shields.io/badge/version-0.2.1-blue" alt="源码版本 0.2.1"></a>
   <a href="docs/KEMO-INTEROP.md"><img src="https://img.shields.io/badge/Kemo%20Protocol-2.0-7c5cff" alt="Kemo Protocol 2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT"></a>
   <a href="docs/KEMO-STUDIO.md"><img src="https://img.shields.io/badge/guide-Studio-0ea5e9" alt="工作台指南"></a>
@@ -162,7 +162,7 @@ Rust 宿主负责校验、调度和执行，用 SQLite 记录运行，用内容�
 
 ## 当前状态
 
-当前正式版本为 [0.2.0](version.json)，安装包与校验文件见 [v0.2.0 Release](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.2.0)。
+当前源码版本为 [0.2.1](version.json)，包含[便携版任务栏启动修复](docs/KEMO-DESKTOP.md#绑定已有便携部署)。已发布的安装包与校验文件见 [v0.2.0 Release](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.2.0)。
 
 目前面向单用户、单宿主试用。工作台认证控制谁能进入，不提供多租户隔离。长时间运行与异机恢复仍待验收，尚未放行无人值守生产部署。升级前请先结束运行，备份配置、数据和外部组件。
 

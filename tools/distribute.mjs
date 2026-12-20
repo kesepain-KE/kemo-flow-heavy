@@ -104,6 +104,8 @@ if (action === 'desktop-stage' && win) {
   copy(desktop + '/target/release/kemo-desktop.exe', path.join(arg, 'kemo-desktop.exe'))
   const loader = desktop + '/target/release/WebView2Loader.dll'
   if (fs.existsSync(loader)) copy(loader, path.join(arg, 'WebView2Loader.dll'))
+  // 部署绑定必须在用户解压后按需生成，不把机器路径或快捷方式打进发行包。
+  copy('deploy/bind-existing.ps1', path.join(arg, 'bind-existing.ps1'))
   archive(arg, 'windows-x64-portable')
 } else if (action === 'server') {
   const dir = fs.mkdtempSync(path.resolve('target/server-'))
