@@ -1,6 +1,6 @@
 //! 便携版显式绑定：仅准备入口，不启动宿主或执行数据库迁移。
 use crate::profile;
-use std::{io::Write, path::Path};
+use std::{fs, io::Write, path::Path};
 use windows::{
     core::{Interface, HSTRING},
     Win32::{
@@ -30,6 +30,9 @@ pub fn identify() -> Result<(), String> {
 
 pub fn bind_existing() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = fs::canonicalize(&exe).map_err(|e| e.to_string())?;
+    // Shell Link 使用普通 Windows 路径；移除 canonicalize 的设备前缀，同时保留展开后的长路径。
+    let exe = exe.strip_prefix(r"\\?\").unwrap_or(&exe).to_path_buf();
     let app = exe.parent().ok_or("无法定位桌面程序")?;
     let destination = app.join("Kemo Flow Heavy.lnk");
     if destination.try_exists().map_err(|e| e.to_string())? {

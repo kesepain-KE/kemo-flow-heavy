@@ -15,7 +15,7 @@ const { version } = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname,
 const [mode, source] = process.argv.slice(2)
 const win = process.platform === 'win32'
 const suffix = win ? '.exe' : ''
-const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'kemo clean-'))
+const sandbox = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kemo clean-')))
 const server = mode === 'server'
 const privateRoot = path.join(sandbox, 'KEMO-FLOW-HEAVY-App')
 const portable = mode === 'portable'
