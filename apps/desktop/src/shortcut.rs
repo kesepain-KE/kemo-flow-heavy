@@ -1,6 +1,6 @@
 //! 便携版显式绑定：仅准备入口，不启动宿主或执行数据库迁移。
 use crate::profile;
-use std::{fs, io::Write, path::Path};
+use std::{io::Write, path::Path};
 use windows::{
     core::{Interface, HSTRING},
     Win32::{
@@ -30,9 +30,6 @@ pub fn identify() -> Result<(), String> {
 
 pub fn bind_existing() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let exe = fs::canonicalize(&exe).map_err(|e| e.to_string())?;
-    // Shell Link 使用普通 Windows 路径；移除 canonicalize 的设备前缀，同时保留展开后的长路径。
-    let exe = exe.strip_prefix(r"\\?\").unwrap_or(&exe).to_path_buf();
     let app = exe.parent().ok_or("无法定位桌面程序")?;
     let destination = app.join("Kemo Flow Heavy.lnk");
     if destination.try_exists().map_err(|e| e.to_string())? {
@@ -74,19 +71,31 @@ pub fn bind_existing() -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-fn save(exe: &Path, app: &Path, path: &Path) -> windows::core::Result<()> {
+fn save(exe: &Path, app: &Path, path: &Path) -> Result<(), String> {
     // SAFETY: 此线程已初始化 COM，所有路径和属性值在调用期间有效。
     unsafe {
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("创建 Shell Link 失败：{e}"))?;
         let target = HSTRING::from(exe.as_os_str());
-        link.SetPath(&target)?;
-        link.SetWorkingDirectory(&HSTRING::from(app.as_os_str()))?;
-        link.SetIconLocation(&target, 0)?;
-        let store: IPropertyStore = link.cast()?;
+        link.SetPath(&target)
+            .map_err(|e| format!("设置快捷方式目标失败：{e}；目标：{}", exe.display()))?;
+        link.SetWorkingDirectory(&HSTRING::from(app.as_os_str()))
+            .map_err(|e| format!("设置快捷方式工作目录失败：{e}"))?;
+        link.SetIconLocation(&target, 0)
+            .map_err(|e| format!("设置快捷方式图标失败：{e}"))?;
+        let store: IPropertyStore = link
+            .cast()
+            .map_err(|e| format!("获取快捷方式属性存储失败：{e}"))?;
         let mut value = PROPVARIANT::default();
-        PropVariantChangeType(&mut value, &PROPVARIANT::from(ID), PVCHF_DEFAULT, VT_LPWSTR)?;
-        store.SetValue(&PKEY_AppUserModel_ID, &value)?;
-        let file: IPersistFile = link.cast()?;
+        PropVariantChangeType(&mut value, &PROPVARIANT::from(ID), PVCHF_DEFAULT, VT_LPWSTR)
+            .map_err(|e| format!("转换任务栏身份属性失败：{e}"))?;
+        store
+            .SetValue(&PKEY_AppUserModel_ID, &value)
+            .map_err(|e| format!("设置任务栏身份失败：{e}"))?;
+        let file: IPersistFile = link
+            .cast()
+            .map_err(|e| format!("获取快捷方式持久化接口失败：{e}"))?;
         file.Save(&HSTRING::from(path.as_os_str()), true)
+            .map_err(|e| format!("保存快捷方式失败：{e}"))
     }
 }
