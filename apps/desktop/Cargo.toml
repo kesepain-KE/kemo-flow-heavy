@@ -1,6 +1,6 @@
 [package]
 name = "kemo-desktop"
-version = "0.2.0"
+version = "0.2.1"
 description = "KEMO-FLOW-HEAVY 桌面外壳（Tauri 2）：内嵌 Rust 宿主与 Studio 工作台"
 authors = ["KEMO-FLOW-HEAVY contributors"]
 edition = "2021"
@@ -25,6 +25,12 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+windows = { version = "0.62", features = [
+    "Win32_Storage_EnhancedStorage",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
 
 [profile.release]
 codegen-units = 1

@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <a href="version.json"><img src="https://img.shields.io/badge/version-0.2.0-blue" alt="Source version 0.2.0"></a>
+  <a href="version.json"><img src="https://img.shields.io/badge/version-0.2.1-blue" alt="Source version 0.2.1"></a>
   <a href="docs/KEMO-INTEROP.md"><img src="https://img.shields.io/badge/Kemo%20Protocol-2.0-7c5cff" alt="Kemo Protocol 2.0"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT"></a>
   <a href="docs/KEMO-STUDIO.md"><img src="https://img.shields.io/badge/guide-Studio-0ea5e9" alt="Studio guide in Chinese"></a>
@@ -162,7 +162,7 @@ The Rust host validates workflows, schedules nodes, and manages execution. SQLit
 
 ## Current status
 
-The current release is [0.2.0](version.json). Installers and checksums are available from the [v0.2.0 release](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.2.0).
+The source tree is at [0.2.1](version.json) and includes the portable taskbar launch fix. Published installers and checksums are available from the [v0.2.0 release](https://github.com/kesepain-KE/kemo-flow-heavy/releases/tag/v0.2.0).
 
 This version is intended for evaluation by one user on one host. Authentication controls access to a shared workspace; it does not isolate tenants. Extended runs and recovery on a different machine still need validation before unattended production use. Finish active runs and back up your configuration, data, and external modules before upgrading.
 

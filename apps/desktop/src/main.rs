@@ -14,7 +14,10 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod profile;
 mod setup;
+#[cfg(windows)]
+mod shortcut;
 
 use std::{
     io::{Read, Write},
@@ -31,14 +34,36 @@ const PROBE_INTERVAL: Duration = Duration::from_millis(250);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--bind-existing")) {
+        if let Err(message) = shortcut::bind_existing() {
+            // Release 使用 Windows GUI 子系统；绑定由脚本调用，需显式附着父控制台，
+            // 否则具体错误只写向不可见的 stderr，自动化与用户都只能看到退出码。
+            #[cfg(windows)]
+            attach_parent_console();
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let profile = match profile::discover() {
+        Ok(profile) => profile,
+        Err(error) => {
+            report_failure(&error);
+            std::process::exit(1);
+        }
+    };
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![setup::defaults, setup::connect])
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
-            let repo_root = resolve_repo_root(&handle);
+            let repo_root = profile
+                .clone()
+                .unwrap_or_else(|| resolve_repo_root(&handle));
+            let bound = profile.is_some();
             // 启动宿主与健康探测会阻塞，窗口创建也放到后台线程，避免主线程同步回调死锁。
             thread::spawn(move || {
-                if let Err(message) = bootstrap(handle, repo_root) {
+                if let Err(message) = bootstrap(handle, repo_root, bound) {
                     report_failure(&message);
                     std::process::exit(1);
                 }
@@ -81,11 +106,27 @@ fn report_failure(message: &str) {
     }
 }
 
-fn bootstrap(app: AppHandle, repo_root: PathBuf) -> Result<(), String> {
-    let config = kemo_runtime::AppConfig::load_desktop(&repo_root, cfg!(debug_assertions))
-        .map_err(|e| e.to_string())?;
+#[cfg(windows)]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    // SAFETY: 仅附着调用进程已有的父控制台；不读取或修改其他进程内存。
+    unsafe {
+        AttachConsole(u32::MAX);
+    }
+}
+
+fn bootstrap(app: AppHandle, repo_root: PathBuf, bound: bool) -> Result<(), String> {
+    let config = if bound {
+        profile::load(&repo_root)?
+    } else {
+        kemo_runtime::AppConfig::load_desktop(&repo_root, cfg!(debug_assertions))
+            .map_err(|e| e.to_string())?
+    };
     ensure_layout(&config.repo_root, &config.server.static_dir)?;
-    if setup::needed(&config) {
+    if !bound && setup::needed(&config) {
         return setup::show(&app, config);
     }
     launch(app, setup::resolve(config)?)

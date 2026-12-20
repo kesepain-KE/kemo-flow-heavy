@@ -1,7 +1,7 @@
 {
   "name": "kemo-flow-heavy",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "KEMO-FLOW-HEAVY 工作流框架：Rust 内核 + TypeScript 前端与注册生态",
   "packageManager": "pnpm@11.17.0",
   "scripts": {
